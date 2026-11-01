@@ -14,6 +14,13 @@ from backend.core.actions.action_executor import (
 )
 from backend.core.learning_engine import get_learning_engine
 
+_confidence_calibration_error = None
+
+
+def set_confidence_calibration_error(value):
+    global _confidence_calibration_error
+    _confidence_calibration_error = value
+
 
 class DecisionEngineV2:
 
@@ -360,7 +367,10 @@ class DecisionEngineV2:
 
         calibration_error = metrics.get(
             "confidence_calibration_error",
-            collection.get("confidence_calibration_error"),
+            collection.get(
+                "confidence_calibration_error",
+                _confidence_calibration_error,
+            ),
         )
         try:
             calibration_error = (

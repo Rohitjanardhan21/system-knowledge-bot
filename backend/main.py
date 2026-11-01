@@ -2598,6 +2598,16 @@ async def cognitive_prediction_accuracy(
     return await load_prediction_accuracy()
 
 
+def _calibration_error_from_snapshot(snapshot: dict) -> float | None:
+    calibration = snapshot.get("calibration", [])
+    errors = [
+        float(bucket.get("calibration_error", 0.0))
+        for bucket in calibration
+        if isinstance(bucket, dict)
+    ]
+    return max(errors) if errors else None
+
+
 @app.get(
     "/cognitive/debug/matcher",
     tags=["Cognitive"],
@@ -2848,6 +2858,12 @@ async def resolve_prediction(
             "false_negative": False,
             "prevented": prevented,
         })
+        from backend.decision_engine_v2 import set_confidence_calibration_error
+
+        accuracy_snapshot = await load_prediction_accuracy()
+        set_confidence_calibration_error(
+            _calibration_error_from_snapshot(accuracy_snapshot)
+        )
 
         return {
             "resolved": pred_id,
@@ -2897,6 +2913,12 @@ async def resolve_prediction(
         "false_negative": False,
         "prevented": prevented,
     })
+    from backend.decision_engine_v2 import set_confidence_calibration_error
+
+    accuracy_snapshot = await load_prediction_accuracy()
+    set_confidence_calibration_error(
+        _calibration_error_from_snapshot(accuracy_snapshot)
+    )
 
     return {
         "resolved": pred_id,
