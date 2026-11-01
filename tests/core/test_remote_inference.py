@@ -48,3 +48,27 @@ def test_remote_inference_remove_only_removes_requested_scope():
 
     assert manager.get_state("device-1", "workspace-a")["samples"] == 0
     assert manager.get_state("device-1", "workspace-b")["samples"] == 1
+
+
+def test_remote_inference_reports_behavior_drift():
+    manager = RemoteInferenceManager(
+        SimpleNamespace(
+            vae_net=_VaeStub(),
+            metrics=SimpleNamespace(model_fitted=False),
+        )
+    )
+    manager.score(
+        "device-1",
+        {"cpu_percent": 5, "memory_percent": 5, "disk_percent": 5},
+        workspace_id="workspace-a",
+    )
+
+    result = manager.score(
+        "device-1",
+        {"cpu_percent": 95, "memory_percent": 95, "disk_percent": 95},
+        workspace_id="workspace-a",
+    )
+
+    assert result["model_version"] == "shared-v1"
+    assert result["drift_score"] > 0.25
+    assert result["drift_status"] == "elevated"

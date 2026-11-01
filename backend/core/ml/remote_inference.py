@@ -26,6 +26,8 @@ class RemoteDeviceState:
 
         self.samples = 0
         self.last_seen = 0.0
+        self.feature_ema = np.zeros(FEAT_DIM, dtype=np.float32)
+        self.drift_score = 0.0
 
         self.if_score = 0.0
         self.vae_score = 0.0
@@ -99,6 +101,16 @@ class RemoteInferenceManager:
         state = self._state(workspace_id, device_id)
         feat = self.build_feature_vector(metrics)
 
+        if state.samples:
+            state.drift_score = round(
+                float(np.mean(np.abs(feat - state.feature_ema))),
+                4,
+            )
+        state.feature_ema = (
+            0.2 * feat + 0.8 * state.feature_ema
+            if state.samples
+            else feat.copy()
+        )
         state.feature_history.append(feat.copy())
         state.samples += 1
         state.last_seen = time.time()
@@ -205,6 +217,11 @@ class RemoteInferenceManager:
             ),
             "model_scope": f"{workspace_id or 'global'}:{device_id}",
             "model_source": "shared_fallback",
+            "model_version": getattr(self.engine, "model_version", "shared-v1"),
+            "drift_score": state.drift_score,
+            "drift_status": (
+                "elevated" if state.drift_score >= 0.25 else "stable"
+            ),
         }
 
     def get_state(self, device_id: str, workspace_id: str = "global") -> dict:
@@ -229,6 +246,11 @@ class RemoteInferenceManager:
             "ensemble_score": state.ensemble_score,
             "model_scope": f"{workspace_id or 'global'}:{device_id}",
             "model_source": "shared_fallback",
+            "model_version": getattr(self.engine, "model_version", "shared-v1"),
+            "drift_score": state.drift_score,
+            "drift_status": (
+                "elevated" if state.drift_score >= 0.25 else "stable"
+            ),
         }
 
     def remove(self, device_id: str, workspace_id: str = "global"):
