@@ -4006,6 +4006,12 @@ except Exception as _ae:
     log.warning("Action executor unavailable: %s", _ae)
     ACTIONS_OK = False
 
+class ActionVerificationPayload(BaseModel):
+    verified: bool
+    note: Optional[str] = Field(default=None, max_length=2000)
+    rolled_back: bool = False
+
+
 @app.get("/actions/available", tags=["Actions"])
 async def list_available_actions(
     failure_type: Optional[str] = None,
@@ -4020,13 +4026,109 @@ async def list_available_actions(
 @app.post("/actions/execute", tags=["Actions"], dependencies=[Depends(require_scope("admin"))])
 async def run_action(
     action_id: str,
+    prediction_id: Optional[str] = None,
     principal: dict = Depends(require_scope("admin")),
 ):
     _require_operator(principal)
     if not ACTIONS_OK:
         return {"success": False, "error": "Action executor not available"}
-    result = await asyncio.get_event_loop().run_in_executor(None, _execute_action, action_id)
-    return result
+    import uuid
+
+    from backend.core.storage.db import save_prediction_action
+
+    execution_id = uuid.uuid4().hex
+    started_at = time.time()
+    await save_prediction_action({
+        "execution_id": execution_id,
+        "prediction_id": prediction_id,
+        "action_id": action_id,
+        "status": "started",
+        "started_at": started_at,
+    })
+
+    try:
+        result = await asyncio.get_event_loop().run_in_executor(
+            None,
+            _execute_action,
+            action_id,
+        )
+        completed_at = time.time()
+        success = bool(isinstance(result, dict) and result.get("success"))
+        await save_prediction_action({
+            "execution_id": execution_id,
+            "prediction_id": prediction_id,
+            "action_id": action_id,
+            "status": "completed" if success else "failed",
+            "started_at": started_at,
+            "completed_at": completed_at,
+            "result": result,
+        })
+        response = dict(result) if isinstance(result, dict) else {
+            "success": success,
+            "result": result,
+        }
+        return {
+            **response,
+            "execution_id": execution_id,
+            "prediction_id": prediction_id,
+            "status": "completed" if success else "failed",
+        }
+    except Exception as exc:
+        await save_prediction_action({
+            "execution_id": execution_id,
+            "prediction_id": prediction_id,
+            "action_id": action_id,
+            "status": "failed",
+            "started_at": started_at,
+            "completed_at": time.time(),
+            "result": {"error": str(exc)},
+        })
+        log.exception("Action execution failed: %s", execution_id)
+        raise HTTPException(status_code=500, detail="Action execution failed") from exc
+
+
+@app.post(
+    "/actions/executions/{execution_id}/verify",
+    tags=["Actions"],
+    dependencies=[Depends(require_scope("admin"))],
+)
+async def verify_action_execution(
+    execution_id: str,
+    payload: ActionVerificationPayload,
+    principal: dict = Depends(require_scope("admin")),
+):
+    _require_operator(principal)
+    from backend.core.storage.db import (
+        load_prediction_action,
+        save_prediction_action,
+    )
+
+    action = await load_prediction_action(execution_id)
+    if action is None:
+        raise HTTPException(status_code=404, detail="Action execution not found")
+    if action.get("status") not in {"completed", "failed", "verified", "rolled_back"}:
+        raise HTTPException(status_code=409, detail="Action execution is not complete")
+    if action.get("verified_at") is not None or action.get("rolled_back_at") is not None:
+        raise HTTPException(status_code=409, detail="Action execution already verified")
+
+    now = time.time()
+    action["status"] = "rolled_back" if payload.rolled_back else "verified"
+    action["verified_at"] = now
+    action["rolled_back_at"] = now if payload.rolled_back else None
+    action["verification"] = {
+        "verified": payload.verified,
+        "note": payload.note,
+    }
+    if not await save_prediction_action(action):
+        raise HTTPException(status_code=503, detail="Could not persist action verification")
+
+    return {
+        "execution_id": execution_id,
+        "status": action["status"],
+        "verified": payload.verified,
+        "rolled_back": payload.rolled_back,
+        "verified_at": now,
+    }
 
 
 @app.post("/judgment/actions/{action_id}/resolve-escalation", tags=["Actions"])

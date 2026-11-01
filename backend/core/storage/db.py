@@ -178,6 +178,23 @@ CREATE TABLE IF NOT EXISTS prediction_outcomes (
 
 CREATE INDEX IF NOT EXISTS idx_prediction_outcomes_incident
 ON prediction_outcomes(incident_id);
+
+CREATE TABLE IF NOT EXISTS prediction_actions (
+    execution_id       TEXT PRIMARY KEY,
+    prediction_id      TEXT,
+    action_id          TEXT NOT NULL,
+    status              TEXT NOT NULL,
+    started_at         REAL NOT NULL,
+    completed_at       REAL,
+    verified_at        REAL,
+    rolled_back_at     REAL,
+    result             TEXT,
+    verification       TEXT,
+    metadata           TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_prediction_actions_prediction
+ON prediction_actions(prediction_id, started_at DESC);
 """
 
 # ─────────────────────────────────────────────────────────
@@ -952,6 +969,53 @@ async def save_prediction_outcome(outcome: dict) -> bool:
     except Exception as e:
         log.error("save_prediction_outcome: %s", e)
         return False
+
+
+async def save_prediction_action(action: dict) -> bool:
+    db = await get_db()
+    if not db:
+        return False
+    try:
+        await db.execute("""
+            INSERT OR REPLACE INTO prediction_actions (
+                execution_id, prediction_id, action_id, status, started_at,
+                completed_at, verified_at, rolled_back_at, result,
+                verification, metadata
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            action.get("execution_id"),
+            action.get("prediction_id"),
+            action.get("action_id"),
+            action.get("status", "started"),
+            action.get("started_at", time.time()),
+            action.get("completed_at"),
+            action.get("verified_at"),
+            action.get("rolled_back_at"),
+            json.dumps(action.get("result")) if isinstance(action.get("result"), (dict, list)) else action.get("result"),
+            json.dumps(action.get("verification")) if isinstance(action.get("verification"), (dict, list)) else action.get("verification"),
+            json.dumps(action.get("metadata")) if isinstance(action.get("metadata"), (dict, list)) else action.get("metadata"),
+        ))
+        await db.commit()
+        return True
+    except Exception as e:
+        log.error("save_prediction_action: %s", e)
+        return False
+
+
+async def load_prediction_action(execution_id: str) -> dict | None:
+    db = await get_db()
+    if not db:
+        return None
+    try:
+        async with db.execute(
+            "SELECT * FROM prediction_actions WHERE execution_id = ?",
+            (execution_id,),
+        ) as cur:
+            row = await cur.fetchone()
+        return dict(row) if row else None
+    except Exception as e:
+        log.error("load_prediction_action: %s", e)
+        return None
 
 
 async def load_active_predictions() -> list[dict]:
