@@ -4156,10 +4156,35 @@ async def verify_action_execution(
             metadata = {}
     metadata = metadata if isinstance(metadata, dict) else {}
     pre_action_risk = metadata.get("pre_action_risk")
+    post_action_risk = payload.post_action_risk
+    recovery_sample_source = "manual"
+    if post_action_risk is None:
+        latest_metrics = await get_cached_metrics() or _last_metrics
+        if isinstance(latest_metrics, dict) and latest_metrics:
+            values = [
+                latest_metrics.get("anomaly_score"),
+                latest_metrics.get("cpu_percent", latest_metrics.get("cpu")),
+                latest_metrics.get("memory_percent", latest_metrics.get("memory")),
+                latest_metrics.get("disk_percent", latest_metrics.get("disk")),
+            ]
+            numeric_values = []
+            for value in values:
+                try:
+                    if value is not None:
+                        numeric_values.append(float(value))
+                except (TypeError, ValueError):
+                    continue
+            if numeric_values:
+                normalized = [
+                    value if value <= 1 else value / 100
+                    for value in numeric_values
+                ]
+                post_action_risk = round(max(0.0, min(1.0, max(normalized))), 4)
+                recovery_sample_source = "latest_telemetry"
     risk_reduction = None
-    if pre_action_risk is not None and payload.post_action_risk is not None:
+    if pre_action_risk is not None and post_action_risk is not None:
         risk_reduction = round(
-            max(-1.0, min(1.0, float(pre_action_risk) - payload.post_action_risk)),
+            max(-1.0, min(1.0, float(pre_action_risk) - post_action_risk)),
             4,
         )
     prevention_confidence = (
@@ -4173,10 +4198,11 @@ async def verify_action_execution(
     action["verification"] = {
         "verified": payload.verified,
         "note": payload.note,
-        "post_action_risk": payload.post_action_risk,
+        "post_action_risk": post_action_risk,
         "recovery_window_seconds": payload.recovery_window_seconds,
         "risk_reduction": risk_reduction,
         "prevention_confidence": prevention_confidence,
+        "recovery_sample_source": recovery_sample_source,
     }
     if not await save_prediction_action(action):
         raise HTTPException(status_code=503, detail="Could not persist action verification")
@@ -4213,9 +4239,10 @@ async def verify_action_execution(
         "verified_at": now,
         "learning_updated": True,
         "pre_action_risk": pre_action_risk,
-        "post_action_risk": payload.post_action_risk,
+        "post_action_risk": post_action_risk,
         "risk_reduction": risk_reduction,
         "prevention_confidence": prevention_confidence,
+        "recovery_sample_source": recovery_sample_source,
     }
 
 
