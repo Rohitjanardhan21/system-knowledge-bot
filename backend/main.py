@@ -4051,7 +4051,20 @@ async def run_action(
         return {"success": False, "error": "Action executor not available"}
     import uuid
 
-    from backend.core.storage.db import save_prediction_action
+    from backend.core.storage.db import get_db, save_prediction_action
+
+    if prediction_id and pre_action_risk is None:
+        db = await get_db()
+        if not db:
+            raise HTTPException(status_code=503, detail="Database unavailable")
+        async with db.execute(
+            "SELECT risk_score FROM predictions WHERE prediction_id = ?",
+            (prediction_id,),
+        ) as cur:
+            prediction_row = await cur.fetchone()
+        if prediction_row is None:
+            raise HTTPException(status_code=404, detail="Prediction not found")
+        pre_action_risk = prediction_row["risk_score"]
 
     execution_id = uuid.uuid4().hex
     started_at = time.time()
