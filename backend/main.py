@@ -3911,12 +3911,13 @@ async def receive_device_metrics(
         "status": "online",
     }
 
-    # Run inference against the shared active model while keeping
-    # temporal/EMA state isolated to this device.
+    # Run inference against the shared fallback model while keeping
+    # temporal/EMA state isolated to this workspace and device.
     try:
         ml = get_remote_inference().score(
             device_id,
             payload.metrics,
+            workspace_id=principal.get("workspace_id", "global"),
         )
         device["ml"] = ml
 

@@ -3,8 +3,7 @@ CVIS — Remote Device Inference
 
 Inference-only scoring for remote devices.
 
-The neural models are shared from the existing MLEngine, while temporal
-history and EMA state remain isolated per device.
+The neural models are shared from the existing MLEngine, while temporal history and EMA state remain isolated per workspace/device.
 """
 
 import time
@@ -17,7 +16,7 @@ from backend.core.ml.ml_engine import FEAT_DIM, SEQ_LEN, TORCH_OK, SK_OK
 
 
 class RemoteDeviceState:
-    """Runtime inference state belonging to exactly one remote device."""
+    """Runtime inference state belonging to exactly one workspace/device."""
 
     def __init__(self):
         self.feature_history = deque(maxlen=SEQ_LEN)
@@ -36,23 +35,25 @@ class RemoteDeviceState:
 
 class RemoteInferenceManager:
     """
-    Scores remote devices using the currently loaded global model.
+    Scores remote devices using the currently loaded fallback model.
 
     Important:
     - Does NOT call MLEngine.ingest()
     - Does NOT call MLEngine.score()
     - Does NOT train the shared models
-    - Maintains sequence history and EMA independently per device
+    - Maintains sequence history and EMA independently per workspace/device
+    - Never allows one workspace's device ID to reuse another workspace's state
     """
 
     def __init__(self, engine):
         self.engine = engine
-        self.devices: Dict[str, RemoteDeviceState] = {}
+        self.devices: Dict[tuple[str, str], RemoteDeviceState] = {}
 
-    def _state(self, device_id: str) -> RemoteDeviceState:
-        if device_id not in self.devices:
-            self.devices[device_id] = RemoteDeviceState()
-        return self.devices[device_id]
+    def _state(self, workspace_id: str, device_id: str) -> RemoteDeviceState:
+        key = (workspace_id or "global", device_id)
+        if key not in self.devices:
+            self.devices[key] = RemoteDeviceState()
+        return self.devices[key]
 
     @staticmethod
     def build_feature_vector(metrics: dict) -> np.ndarray:
@@ -89,8 +90,13 @@ class RemoteInferenceManager:
 
         return values
 
-    def score(self, device_id: str, metrics: dict) -> dict:
-        state = self._state(device_id)
+    def score(
+        self,
+        device_id: str,
+        metrics: dict,
+        workspace_id: str = "global",
+    ) -> dict:
+        state = self._state(workspace_id, device_id)
         feat = self.build_feature_vector(metrics)
 
         state.feature_history.append(feat.copy())
@@ -197,10 +203,12 @@ class RemoteInferenceManager:
             "model_fitted": bool(
                 getattr(self.engine.metrics, "model_fitted", False)
             ),
+            "model_scope": f"{workspace_id or 'global'}:{device_id}",
+            "model_source": "shared_fallback",
         }
 
-    def get_state(self, device_id: str) -> dict:
-        state = self.devices.get(device_id)
+    def get_state(self, device_id: str, workspace_id: str = "global") -> dict:
+        state = self.devices.get((workspace_id or "global", device_id))
 
         if state is None:
             return {
@@ -219,7 +227,9 @@ class RemoteInferenceManager:
             "vae_score": state.vae_score,
             "lstm_score": state.lstm_score,
             "ensemble_score": state.ensemble_score,
+            "model_scope": f"{workspace_id or 'global'}:{device_id}",
+            "model_source": "shared_fallback",
         }
 
-    def remove(self, device_id: str):
-        self.devices.pop(device_id, None)
+    def remove(self, device_id: str, workspace_id: str = "global"):
+        self.devices.pop((workspace_id or "global", device_id), None)
