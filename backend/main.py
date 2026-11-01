@@ -4251,8 +4251,14 @@ async def verify_action_execution(
             max(-1.0, min(1.0, float(pre_action_risk) - post_action_risk)),
             4,
         )
+    sustained_recovery = (
+        len(recovery_samples) >= 3
+        and (payload.recovery_window_seconds or 0) >= 30
+    )
     prevention_confidence = (
-        "high" if payload.verified and risk_reduction is not None and risk_reduction >= 0.1
+        "high"
+        if payload.verified and risk_reduction is not None
+        and risk_reduction >= 0.1 and sustained_recovery
         else "low" if payload.verified
         else "unverified"
     )
@@ -4281,7 +4287,11 @@ async def verify_action_execution(
             payload.rolled_back
             or (
                 payload.verified
-                and (risk_reduction is None or risk_reduction < 0.1)
+            and (
+                risk_reduction is None
+                or risk_reduction < 0.1
+                or not sustained_recovery
+            )
             )
         ) else ("success" if payload.verified else "failed")
         get_learning_engine(
