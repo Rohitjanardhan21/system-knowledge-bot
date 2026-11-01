@@ -4136,12 +4136,33 @@ async def verify_action_execution(
     if not await save_prediction_action(action):
         raise HTTPException(status_code=503, detail="Could not persist action verification")
 
+    try:
+        from backend.core.learning_engine import get_learning_engine
+
+        learning_status = "partial" if payload.rolled_back else (
+            "success" if payload.verified else "failed"
+        )
+        get_learning_engine(
+            principal.get("workspace_id", "global")
+        ).record_outcome(
+            action.get("action_id"),
+            {"status": learning_status, "verified": payload.verified},
+            trusted=True,
+        )
+    except (RuntimeError, ValueError) as exc:
+        log.error("Failed to update learning from %s: %s", execution_id, exc)
+        raise HTTPException(
+            status_code=503,
+            detail="Action verified but learning update failed",
+        ) from exc
+
     return {
         "execution_id": execution_id,
         "status": action["status"],
         "verified": payload.verified,
         "rolled_back": payload.rolled_back,
         "verified_at": now,
+        "learning_updated": True,
     }
 
 
