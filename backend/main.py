@@ -1965,11 +1965,20 @@ async def activate_version(
     principal: dict = Depends(require_scope("admin")),
 ):
     _require_operator(principal)
+    gate = get_registry().evaluate_activation(model_name, version_id)
+    if not gate["eligible"]:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "message": "Model failed activation quality gate",
+                "evaluation": gate,
+            },
+        )
     state = get_registry().activate(model_name, version_id)
     if not state:
         raise HTTPException(404, "Version not found")
     get_engine().load_state_dict(state)
-    return {"activated": version_id}
+    return {"activated": version_id, "evaluation": gate}
 
 @app.post("/models/rollback/{model_name}", tags=["Versioning"], dependencies=[Depends(require_scope("admin"))])
 async def rollback(
