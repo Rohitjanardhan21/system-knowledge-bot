@@ -4028,6 +4028,11 @@ class ActionVerificationPayload(BaseModel):
     recovery_window_seconds: Optional[float] = Field(default=None, ge=0.0)
 
 
+class ActionRecoverySamplePayload(BaseModel):
+    risk_score: float = Field(ge=0.0, le=1.0)
+    observed_at: Optional[float] = None
+
+
 @app.get("/actions/available", tags=["Actions"])
 async def list_available_actions(
     failure_type: Optional[str] = None,
@@ -4124,6 +4129,53 @@ async def run_action(
 
 
 @app.post(
+    "/actions/executions/{execution_id}/samples",
+    tags=["Actions"],
+    dependencies=[Depends(require_scope("admin"))],
+)
+async def record_action_recovery_sample(
+    execution_id: str,
+    payload: ActionRecoverySamplePayload,
+    principal: dict = Depends(require_scope("admin")),
+):
+    _require_operator(principal)
+    from backend.core.storage.db import (
+        load_prediction_action,
+        save_prediction_action,
+    )
+
+    action = await load_prediction_action(execution_id)
+    if action is None:
+        raise HTTPException(status_code=404, detail="Action execution not found")
+    if action.get("status") in {"verified", "rolled_back"}:
+        raise HTTPException(status_code=409, detail="Action execution already verified")
+
+    metadata = action.get("metadata")
+    if isinstance(metadata, str):
+        try:
+            metadata = _json.loads(metadata)
+        except _json.JSONDecodeError:
+            metadata = {}
+    metadata = metadata if isinstance(metadata, dict) else {}
+    samples = metadata.get("recovery_samples")
+    samples = samples if isinstance(samples, list) else []
+    samples.append({
+        "risk_score": payload.risk_score,
+        "observed_at": payload.observed_at or time.time(),
+    })
+    metadata["recovery_samples"] = samples[-60:]
+    action["metadata"] = metadata
+    if not await save_prediction_action(action):
+        raise HTTPException(status_code=503, detail="Could not persist recovery sample")
+
+    return {
+        "execution_id": execution_id,
+        "samples": len(metadata["recovery_samples"]),
+        "latest_risk": payload.risk_score,
+    }
+
+
+@app.post(
     "/actions/executions/{execution_id}/verify",
     tags=["Actions"],
     dependencies=[Depends(require_scope("admin"))],
@@ -4156,8 +4208,20 @@ async def verify_action_execution(
             metadata = {}
     metadata = metadata if isinstance(metadata, dict) else {}
     pre_action_risk = metadata.get("pre_action_risk")
+    recovery_samples = [
+        sample for sample in metadata.get("recovery_samples", [])
+        if isinstance(sample, dict) and sample.get("risk_score") is not None
+    ]
     post_action_risk = payload.post_action_risk
     recovery_sample_source = "manual"
+    peak_recovery_risk = None
+    average_recovery_risk = None
+    if post_action_risk is None and recovery_samples:
+        sample_risks = [float(sample["risk_score"]) for sample in recovery_samples]
+        average_recovery_risk = round(sum(sample_risks) / len(sample_risks), 4)
+        peak_recovery_risk = round(max(sample_risks), 4)
+        post_action_risk = average_recovery_risk
+        recovery_sample_source = "recovery_window"
     if post_action_risk is None:
         latest_metrics = await get_cached_metrics() or _last_metrics
         if isinstance(latest_metrics, dict) and latest_metrics:
@@ -4203,6 +4267,9 @@ async def verify_action_execution(
         "risk_reduction": risk_reduction,
         "prevention_confidence": prevention_confidence,
         "recovery_sample_source": recovery_sample_source,
+        "recovery_sample_count": len(recovery_samples),
+        "peak_recovery_risk": peak_recovery_risk,
+        "average_recovery_risk": average_recovery_risk,
     }
     if not await save_prediction_action(action):
         raise HTTPException(status_code=503, detail="Could not persist action verification")
@@ -4243,6 +4310,9 @@ async def verify_action_execution(
         "risk_reduction": risk_reduction,
         "prevention_confidence": prevention_confidence,
         "recovery_sample_source": recovery_sample_source,
+        "recovery_sample_count": len(recovery_samples),
+        "peak_recovery_risk": peak_recovery_risk,
+        "average_recovery_risk": average_recovery_risk,
     }
 
 
