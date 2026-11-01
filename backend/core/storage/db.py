@@ -1250,12 +1250,45 @@ async def load_prediction_accuracy() -> dict:
             (baseline_threshold, baseline_threshold, baseline_threshold),
         ) as cur:
             baseline = dict(await cur.fetchone())
+        async with db.execute(
+            """
+            SELECT p.confidence, o.outcome
+            FROM predictions p
+            INNER JOIN prediction_outcomes o
+                ON o.prediction_id = p.prediction_id
+            WHERE p.confidence IS NOT NULL
+            """
+        ) as cur:
+            calibration_rows = await cur.fetchall()
 
         resolved = int(outcomes["resolved_predictions"] or 0)
         correct = int(outcomes["correct_predictions"] or 0)
         baseline_tp = int(baseline["true_positives"] or 0)
         baseline_fp = int(baseline["false_positives"] or 0)
         baseline_fn = int(baseline["false_negatives"] or 0)
+        calibration_buckets = []
+        for bucket in range(5):
+            rows = [
+                row for row in calibration_rows
+                if bucket / 5 <= float(row["confidence"])
+                and (
+                    float(row["confidence"]) < (bucket + 1) / 5
+                    or bucket == 4
+                )
+            ]
+            if not rows:
+                continue
+            observed = sum(
+                row["outcome"] in {"correct", "prevented"} for row in rows
+            ) / len(rows)
+            predicted = sum(float(row["confidence"]) for row in rows) / len(rows)
+            calibration_buckets.append({
+                "range": f"{bucket * 20}-{(bucket + 1) * 20}%",
+                "samples": len(rows),
+                "predicted_confidence": round(predicted, 4),
+                "observed_success_rate": round(observed, 4),
+                "calibration_error": round(abs(predicted - observed), 4),
+            })
         return {
             "available": True,
             "resolved_predictions": resolved,
@@ -1303,6 +1336,7 @@ async def load_prediction_accuracy() -> dict:
                     else None
                 ),
             },
+            "calibration": calibration_buckets,
         }
     except Exception as e:
         log.error("load_prediction_accuracy: %s", e)

@@ -166,6 +166,13 @@ export interface PredictionAccuracy {
     precision?: number | null;
     recall?: number | null;
   };
+  calibration?: Array<{
+    range?: string;
+    samples?: number;
+    predicted_confidence?: number;
+    observed_success_rate?: number;
+    calibration_error?: number;
+  }>;
 }
 
 export async function fetchPredictionAccuracy(): Promise<PredictionAccuracy> {
