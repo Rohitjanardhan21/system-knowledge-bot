@@ -358,6 +358,26 @@ class DecisionEngineV2:
             confidence = min(confidence, 0.60)
             reason = f"{reason} → elevated behavior drift requires confirmation"
 
+        calibration_error = metrics.get(
+            "confidence_calibration_error",
+            collection.get("confidence_calibration_error"),
+        )
+        try:
+            calibration_error = (
+                float(calibration_error)
+                if calibration_error is not None
+                else None
+            )
+        except (TypeError, ValueError):
+            calibration_error = None
+        calibration_degraded = (
+            calibration_error is not None and calibration_error > 0.15
+        )
+        if calibration_degraded:
+            auto_execute = False
+            confidence = min(confidence, 0.60)
+            reason = f"{reason} → confidence calibration degraded"
+
         temporal = metrics.get("temporal")
         temporal = temporal if isinstance(temporal, dict) else {}
         data_points = temporal.get("data_points", metrics.get("sample_count"))
@@ -409,12 +429,14 @@ class DecisionEngineV2:
                     "autonomous_action_allowed": not (
                         evidence_degraded or evidence_stale or evidence_insufficient
                         or drift_elevated
+                        or calibration_degraded
                     ),
                     "drift_status": drift_status,
                     "drift_score": metrics.get(
                         "drift_score",
                         collection.get("drift_score"),
                     ),
+                    "confidence_calibration_error": calibration_error,
                 },
                 "abstained": evidence_insufficient,
                 "uncertainty_reason": uncertainty_reason,

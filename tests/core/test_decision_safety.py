@@ -207,6 +207,7 @@ def test_elevated_drift_requires_confirmation(monkeypatch):
             "disk": 90,
             "drift_status": "elevated",
             "drift_score": 0.4,
+            "confidence_calibration_error": 0.2,
         },
         {},
     )
@@ -215,3 +216,4 @@ def test_elevated_drift_requires_confirmation(monkeypatch):
     assert result["requires_confirmation"] is True
     assert result["confidence"] <= 0.60
     assert result["evidence_quality"]["drift_status"] == "elevated"
+    assert result["evidence_quality"]["confidence_calibration_error"] == 0.2
