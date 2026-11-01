@@ -137,6 +137,7 @@ def test_stale_evidence_disables_autonomous_execution(monkeypatch):
             "memory": 30,
             "disk": 90,
             "collection": {"state": "stale", "sample_age_seconds": 45},
+            "temporal": {"data_points": 4},
         },
         {},
     )
@@ -145,3 +146,5 @@ def test_stale_evidence_disables_autonomous_execution(monkeypatch):
     assert result["requires_confirmation"] is True
     assert result["confidence"] <= 0.55
     assert result["evidence_quality"]["autonomous_action_allowed"] is False
+    assert result["abstained"] is True
+    assert result["uncertainty_reason"]

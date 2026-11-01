@@ -347,6 +347,26 @@ class DecisionEngineV2:
             confidence = min(confidence, 0.55)
             reason = f"{reason} → stale or degraded evidence requires confirmation"
 
+        temporal = metrics.get("temporal")
+        temporal = temporal if isinstance(temporal, dict) else {}
+        data_points = temporal.get("data_points", metrics.get("sample_count"))
+        try:
+            data_points = int(data_points) if data_points is not None else None
+        except (TypeError, ValueError):
+            data_points = None
+        evidence_insufficient = quality_status in {"starting", "warming_up"} or (
+            data_points is not None and data_points < 10
+        )
+        uncertainty_reason = None
+        if evidence_insufficient:
+            auto_execute = False
+            confidence = min(confidence, 0.45)
+            final_action = "observe"
+            uncertainty_reason = (
+                "insufficient temporal evidence; waiting for a stable telemetry window"
+            )
+            reason = f"{reason} → abstaining until evidence is sufficient"
+
         # -------------------------------------------------
         # 🧠 BUILD DECISION
         # -------------------------------------------------
@@ -374,8 +394,13 @@ class DecisionEngineV2:
                 "evidence_quality": {
                     "status": quality_status,
                     "sample_age_seconds": sample_age,
-                    "autonomous_action_allowed": not (evidence_degraded or evidence_stale),
+                    "data_points": data_points,
+                    "autonomous_action_allowed": not (
+                        evidence_degraded or evidence_stale or evidence_insufficient
+                    ),
                 },
+                "abstained": evidence_insufficient,
+                "uncertainty_reason": uncertainty_reason,
                 "caused_by": primary_cause.get("caused_by"),
                 "impact_chain": primary_cause.get("impact_chain", []),
                 "application_attribution": application_attribution
