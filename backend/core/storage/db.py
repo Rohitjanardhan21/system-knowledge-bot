@@ -1077,6 +1077,26 @@ async def record_recovery_samples_for_device(
         return 0
 
 
+async def mark_prediction_resolved(prediction_id: str) -> bool:
+    db = await get_db()
+    if not db:
+        return False
+    try:
+        cursor = await db.execute(
+            """
+            UPDATE predictions
+            SET status = 'resolved'
+            WHERE prediction_id = ? AND status = 'active'
+            """,
+            (prediction_id,),
+        )
+        await db.commit()
+        return cursor.rowcount > 0
+    except Exception as e:
+        log.error("mark_prediction_resolved: %s", e)
+        return False
+
+
 async def load_active_predictions() -> list[dict]:
     db = await get_db()
     if not db:

@@ -4354,14 +4354,19 @@ async def verify_action_execution(
         action.get("prediction_id")
         and prevention_confidence == "high"
     ):
+        prediction_id = action["prediction_id"]
         prediction_outcome_recorded = await save_prediction_outcome({
-            "prediction_id": action["prediction_id"],
+            "prediction_id": prediction_id,
             "outcome": "prevented",
             "false_positive": False,
             "false_negative": False,
             "prevented": True,
             "lead_time_seconds": None,
         })
+        if prediction_outcome_recorded:
+            from backend.core.storage.db import mark_prediction_resolved
+
+            await mark_prediction_resolved(prediction_id)
 
     return {
         "execution_id": execution_id,
