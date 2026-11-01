@@ -1209,6 +1209,40 @@ async def load_prediction_accuracy() -> dict:
             "active_predictions": 0,
         }
     try:
+        expiry_cutoff = time.time()
+        async with db.execute(
+            """
+            SELECT prediction_id, expected_at
+            FROM predictions
+            WHERE status = 'active'
+              AND expected_at IS NOT NULL
+              AND expected_at < ?
+            """,
+            (expiry_cutoff,),
+        ) as cur:
+            expired = await cur.fetchall()
+        for prediction in expired:
+            await db.execute(
+                """
+                UPDATE predictions
+                SET status = 'expired'
+                WHERE prediction_id = ? AND status = 'active'
+                """,
+                (prediction["prediction_id"],),
+            )
+            await db.execute(
+                """
+                INSERT INTO prediction_outcomes (
+                    prediction_id, outcome, false_positive,
+                    false_negative, prevented, validated_at
+                ) VALUES (?, 'unobserved', 0, 1, 0, ?)
+                ON CONFLICT(prediction_id) DO NOTHING
+                """,
+                (prediction["prediction_id"], expiry_cutoff),
+            )
+        if expired:
+            await db.commit()
+
         async with db.execute(
             """
             SELECT
