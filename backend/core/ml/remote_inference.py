@@ -255,3 +255,18 @@ class RemoteInferenceManager:
 
     def remove(self, device_id: str, workspace_id: str = "global"):
         self.devices.pop((workspace_id or "global", device_id), None)
+
+    def quality(self, workspace_id: str = "global") -> dict:
+        scope = workspace_id or "global"
+        states = [
+            state for (state_workspace, _), state in self.devices.items()
+            if state_workspace == scope
+        ]
+        elevated = sum(1 for state in states if state.drift_score >= 0.25)
+        return {
+            "model_source": "shared_fallback",
+            "model_version": getattr(self.engine, "model_version", "shared-v1"),
+            "devices": len(states),
+            "elevated_drift_devices": elevated,
+            "status": "degraded" if elevated else "stable",
+        }

@@ -1807,6 +1807,9 @@ async def os_status(
         "ps_available": PS_OK,
         "system_identity": _system_identity(),
         "collection": status,
+        "model_quality": get_remote_inference().quality(
+            principal.get("workspace_id", "global")
+        ),
         "memory_pressure_forecast": _memory_pressure_forecast(time.time()),
         "data_quality": {
             "status": status["state"],

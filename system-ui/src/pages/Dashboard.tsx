@@ -1227,6 +1227,13 @@ interface SystemStatus {
     synthetic_metrics?: boolean;
     last_error?: string | null;
   };
+  model_quality?: {
+    model_version?: string;
+    model_source?: string;
+    devices?: number;
+    elevated_drift_devices?: number;
+    status?: string;
+  };
   data_quality?: {
     status?: string;
     source?: string;
@@ -2456,6 +2463,14 @@ export default function Dashboard({ onLogout }: DashboardProps) {
               icon="⌁"
               tooltip="Number of gaps longer than three polling intervals"
               alert={(data.collection?.gap_count ?? 0) > 0}
+            />
+            <MetricCard
+              label="Model Quality"
+              value={data.model_quality?.status?.toUpperCase() ?? "UNKNOWN"}
+              subtitle={`${data.model_quality?.elevated_drift_devices ?? 0} devices with elevated drift`}
+              icon="∿"
+              tooltip={`Model ${data.model_quality?.model_version ?? "unknown"} · ${data.model_quality?.model_source ?? "unknown"}`}
+              alert={data.model_quality?.status === "degraded"}
             />
           </div>
         </Section>
