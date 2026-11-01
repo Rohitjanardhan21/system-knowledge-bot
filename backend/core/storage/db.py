@@ -1171,9 +1171,32 @@ async def load_prediction_accuracy() -> dict:
             "FROM predictions WHERE status = 'active'"
         ) as cur:
             active_predictions = int((await cur.fetchone())["active_predictions"])
+        baseline_threshold = 0.8
+        async with db.execute(
+            """
+            SELECT
+                COALESCE(SUM(CASE
+                    WHEN p.risk_score >= ? AND o.outcome IN ('correct', 'prevented')
+                    THEN 1 ELSE 0 END), 0) AS true_positives,
+                COALESCE(SUM(CASE
+                    WHEN p.risk_score >= ? AND o.outcome = 'incorrect'
+                    THEN 1 ELSE 0 END), 0) AS false_positives,
+                COALESCE(SUM(CASE
+                    WHEN p.risk_score < ? AND o.outcome IN ('correct', 'prevented')
+                    THEN 1 ELSE 0 END), 0) AS false_negatives
+            FROM predictions p
+            INNER JOIN prediction_outcomes o
+                ON o.prediction_id = p.prediction_id
+            """,
+            (baseline_threshold, baseline_threshold, baseline_threshold),
+        ) as cur:
+            baseline = dict(await cur.fetchone())
 
         resolved = int(outcomes["resolved_predictions"] or 0)
         correct = int(outcomes["correct_predictions"] or 0)
+        baseline_tp = int(baseline["true_positives"] or 0)
+        baseline_fp = int(baseline["false_positives"] or 0)
+        baseline_fn = int(baseline["false_negatives"] or 0)
         return {
             "available": True,
             "resolved_predictions": resolved,
@@ -1204,6 +1227,23 @@ async def load_prediction_accuracy() -> dict:
                 if outcomes["average_lead_time_seconds"] is not None
                 else None
             ),
+            "baseline": {
+                "name": "static_risk_threshold",
+                "threshold": baseline_threshold,
+                "true_positives": baseline_tp,
+                "false_positives": baseline_fp,
+                "false_negatives": baseline_fn,
+                "precision": (
+                    round(baseline_tp / (baseline_tp + baseline_fp), 4)
+                    if baseline_tp + baseline_fp
+                    else None
+                ),
+                "recall": (
+                    round(baseline_tp / (baseline_tp + baseline_fn), 4)
+                    if baseline_tp + baseline_fn
+                    else None
+                ),
+            },
         }
     except Exception as e:
         log.error("load_prediction_accuracy: %s", e)

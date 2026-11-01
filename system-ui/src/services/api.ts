@@ -160,6 +160,12 @@ export interface PredictionAccuracy {
   false_positive_rate?: number | null;
   false_negative_rate?: number | null;
   average_lead_time_seconds?: number | null;
+  baseline?: {
+    name?: string;
+    threshold?: number;
+    precision?: number | null;
+    recall?: number | null;
+  };
 }
 
 export async function fetchPredictionAccuracy(): Promise<PredictionAccuracy> {

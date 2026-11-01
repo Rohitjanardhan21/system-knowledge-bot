@@ -2519,6 +2519,15 @@ export default function Dashboard({ onLogout }: DashboardProps) {
                 icon="✓"
                 tooltip="Predictions followed by a verified preventive intervention"
               />
+              <MetricCard
+                label="Baseline Precision"
+                value={predictionAccuracy.baseline?.precision == null
+                  ? "—"
+                  : `${(predictionAccuracy.baseline.precision * 100).toFixed(1)}%`}
+                subtitle="Static risk threshold"
+                icon="Δ"
+                tooltip="Precision from a fixed 0.8 risk threshold, used to measure whether learned predictions add value"
+              />
             </div>
           </Section>
         )}
