@@ -148,3 +148,70 @@ def test_stale_evidence_disables_autonomous_execution(monkeypatch):
     assert result["evidence_quality"]["autonomous_action_allowed"] is False
     assert result["abstained"] is True
     assert result["uncertainty_reason"]
+
+
+def test_elevated_drift_requires_confirmation(monkeypatch):
+    engine = DecisionEngineV2.__new__(DecisionEngineV2)
+    engine.agent = type(
+        "AgentStub",
+        (),
+        {
+            "epsilon": 0.0,
+            "encode_state": lambda self, metrics: "state",
+            "select_action": lambda self, state: "clear_temp",
+        },
+    )()
+    engine.policy_engine = type(
+        "PolicyStub", (), {"get_best_action": lambda self, state: "clear_temp"}
+    )()
+    engine.simulator = type(
+        "SimulatorStub",
+        (),
+        {"find_best_action": lambda self, metrics, actions: ("clear_temp", [])},
+    )()
+    engine.causal_engine = type(
+        "CausalStub",
+        (),
+        {
+            "detect": lambda self, *args, **kwargs: {
+                "primary_cause": {
+                    "type": "disk_pressure",
+                    "recommended_action": "clear_temp",
+                },
+                "system_risk": 0.9,
+            }
+        },
+    )()
+    engine.causal_action_map = {
+        "disk_pressure": {"action": "clear_temp", "mode": "remediation"},
+    }
+    learning = type(
+        "LearningStub",
+        (),
+        {
+            "get_action_weight": lambda self, action: 0.9,
+            "get_action_stats": lambda self, action: {"weight": 0.9},
+        },
+    )()
+    monkeypatch.setattr(decision_engine_v2, "get_learning_engine", lambda _: learning)
+    monkeypatch.setattr(
+        decision_engine_v2,
+        "get_system_profile",
+        lambda: {"memory": {"total_gb": 8}, "gpu": []},
+    )
+
+    result = engine.decide(
+        {
+            "cpu": 20,
+            "memory": 30,
+            "disk": 90,
+            "drift_status": "elevated",
+            "drift_score": 0.4,
+        },
+        {},
+    )
+
+    assert result["auto_execute"] is False
+    assert result["requires_confirmation"] is True
+    assert result["confidence"] <= 0.60
+    assert result["evidence_quality"]["drift_status"] == "elevated"

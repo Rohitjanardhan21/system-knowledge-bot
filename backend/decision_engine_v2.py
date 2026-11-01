@@ -347,6 +347,17 @@ class DecisionEngineV2:
             confidence = min(confidence, 0.55)
             reason = f"{reason} → stale or degraded evidence requires confirmation"
 
+        drift_status = str(
+            metrics.get("drift_status")
+            or collection.get("drift_status")
+            or "stable"
+        ).lower()
+        drift_elevated = drift_status == "elevated"
+        if drift_elevated:
+            auto_execute = False
+            confidence = min(confidence, 0.60)
+            reason = f"{reason} → elevated behavior drift requires confirmation"
+
         temporal = metrics.get("temporal")
         temporal = temporal if isinstance(temporal, dict) else {}
         data_points = temporal.get("data_points", metrics.get("sample_count"))
@@ -397,6 +408,12 @@ class DecisionEngineV2:
                     "data_points": data_points,
                     "autonomous_action_allowed": not (
                         evidence_degraded or evidence_stale or evidence_insufficient
+                        or drift_elevated
+                    ),
+                    "drift_status": drift_status,
+                    "drift_score": metrics.get(
+                        "drift_score",
+                        collection.get("drift_score"),
                     ),
                 },
                 "abstained": evidence_insufficient,
