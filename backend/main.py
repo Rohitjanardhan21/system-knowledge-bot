@@ -1802,14 +1802,24 @@ async def os_status(
 ):
     cached = await get_cached_metrics()
     status = _collection_status()
+    model_quality = get_remote_inference().quality(
+        principal.get("workspace_id", "global")
+    )
+    model_versions = get_registry().list_versions("ensemble")
+    model_quality.update({
+        "rollback_available": len(model_versions) >= 2,
+        "rollback_policy": (
+            "manual_review_required"
+            if len(model_versions) >= 2
+            else "no_previous_version"
+        ),
+    })
     payload = dict(cached or _last_metrics)
     payload.update({
         "ps_available": PS_OK,
         "system_identity": _system_identity(),
         "collection": status,
-        "model_quality": get_remote_inference().quality(
-            principal.get("workspace_id", "global")
-        ),
+        "model_quality": model_quality,
         "memory_pressure_forecast": _memory_pressure_forecast(time.time()),
         "data_quality": {
             "status": status["state"],

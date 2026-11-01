@@ -1233,6 +1233,8 @@ interface SystemStatus {
     devices?: number;
     elevated_drift_devices?: number;
     status?: string;
+    rollback_available?: boolean;
+    rollback_policy?: string;
   };
   data_quality?: {
     status?: string;
@@ -2467,9 +2469,9 @@ export default function Dashboard({ onLogout }: DashboardProps) {
             <MetricCard
               label="Model Quality"
               value={data.model_quality?.status?.toUpperCase() ?? "UNKNOWN"}
-              subtitle={`${data.model_quality?.elevated_drift_devices ?? 0} devices with elevated drift`}
+              subtitle={`${data.model_quality?.elevated_drift_devices ?? 0} drifted · ${data.model_quality?.rollback_available ? "rollback ready" : "no prior version"}`}
               icon="∿"
-              tooltip={`Model ${data.model_quality?.model_version ?? "unknown"} · ${data.model_quality?.model_source ?? "unknown"}`}
+              tooltip={`Model ${data.model_quality?.model_version ?? "unknown"} · ${data.model_quality?.model_source ?? "unknown"} · ${data.model_quality?.rollback_policy ?? "unknown"}`}
               alert={data.model_quality?.status === "degraded"}
             />
           </div>
