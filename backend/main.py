@@ -4024,6 +4024,8 @@ class ActionVerificationPayload(BaseModel):
     verified: bool
     note: Optional[str] = Field(default=None, max_length=2000)
     rolled_back: bool = False
+    post_action_risk: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+    recovery_window_seconds: Optional[float] = Field(default=None, ge=0.0)
 
 
 @app.get("/actions/available", tags=["Actions"])
@@ -4041,6 +4043,7 @@ async def list_available_actions(
 async def run_action(
     action_id: str,
     prediction_id: Optional[str] = None,
+    pre_action_risk: Optional[float] = None,
     principal: dict = Depends(require_scope("admin")),
 ):
     _require_operator(principal)
@@ -4058,6 +4061,9 @@ async def run_action(
         "action_id": action_id,
         "status": "started",
         "started_at": started_at,
+        "metadata": {
+            "pre_action_risk": pre_action_risk,
+        },
     })
 
     try:
@@ -4076,6 +4082,9 @@ async def run_action(
             "started_at": started_at,
             "completed_at": completed_at,
             "result": result,
+            "metadata": {
+                "pre_action_risk": pre_action_risk,
+            },
         })
         response = dict(result) if isinstance(result, dict) else {
             "success": success,
@@ -4126,12 +4135,35 @@ async def verify_action_execution(
         raise HTTPException(status_code=409, detail="Action execution already verified")
 
     now = time.time()
+    metadata = action.get("metadata")
+    if isinstance(metadata, str):
+        try:
+            metadata = _json.loads(metadata)
+        except _json.JSONDecodeError:
+            metadata = {}
+    metadata = metadata if isinstance(metadata, dict) else {}
+    pre_action_risk = metadata.get("pre_action_risk")
+    risk_reduction = None
+    if pre_action_risk is not None and payload.post_action_risk is not None:
+        risk_reduction = round(
+            max(-1.0, min(1.0, float(pre_action_risk) - payload.post_action_risk)),
+            4,
+        )
+    prevention_confidence = (
+        "high" if payload.verified and risk_reduction is not None and risk_reduction >= 0.1
+        else "low" if payload.verified
+        else "unverified"
+    )
     action["status"] = "rolled_back" if payload.rolled_back else "verified"
     action["verified_at"] = now
     action["rolled_back_at"] = now if payload.rolled_back else None
     action["verification"] = {
         "verified": payload.verified,
         "note": payload.note,
+        "post_action_risk": payload.post_action_risk,
+        "recovery_window_seconds": payload.recovery_window_seconds,
+        "risk_reduction": risk_reduction,
+        "prevention_confidence": prevention_confidence,
     }
     if not await save_prediction_action(action):
         raise HTTPException(status_code=503, detail="Could not persist action verification")
@@ -4139,9 +4171,13 @@ async def verify_action_execution(
     try:
         from backend.core.learning_engine import get_learning_engine
 
-        learning_status = "partial" if payload.rolled_back else (
-            "success" if payload.verified else "failed"
-        )
+        learning_status = "partial" if (
+            payload.rolled_back
+            or (
+                payload.verified
+                and (risk_reduction is None or risk_reduction < 0.1)
+            )
+        ) else ("success" if payload.verified else "failed")
         get_learning_engine(
             principal.get("workspace_id", "global")
         ).record_outcome(
@@ -4163,6 +4199,10 @@ async def verify_action_execution(
         "rolled_back": payload.rolled_back,
         "verified_at": now,
         "learning_updated": True,
+        "pre_action_risk": pre_action_risk,
+        "post_action_risk": payload.post_action_risk,
+        "risk_reduction": risk_reduction,
+        "prevention_confidence": prevention_confidence,
     }
 
 
