@@ -3933,6 +3933,15 @@ async def receive_device_metrics(
             workspace_id=principal.get("workspace_id", "global"),
         )
         device["ml"] = ml
+        from backend.core.storage.db import record_recovery_samples_for_device
+
+        device["recovery_samples_recorded"] = (
+            await record_recovery_samples_for_device(
+                device_id,
+                float(ml.get("ensemble_score", 0.0)),
+                observed_at=payload.timestamp,
+            )
+        )
 
         # Evaluate this remote device independently from local backend alerts.
         alert_metrics = {

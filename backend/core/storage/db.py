@@ -1018,6 +1018,65 @@ async def load_prediction_action(execution_id: str) -> dict | None:
         return None
 
 
+async def record_recovery_samples_for_device(
+    device_id: str,
+    risk_score: float,
+    observed_at: float | None = None,
+) -> int:
+    db = await get_db()
+    if not db:
+        return 0
+    try:
+        async with db.execute(
+            """
+            SELECT pa.*
+            FROM prediction_actions pa
+            INNER JOIN predictions p
+                ON p.prediction_id = pa.prediction_id
+            WHERE p.device_id = ?
+              AND pa.status IN ('completed', 'failed')
+              AND pa.verified_at IS NULL
+              AND pa.rolled_back_at IS NULL
+            """,
+            (device_id,),
+        ) as cur:
+            actions = [dict(row) for row in await cur.fetchall()]
+
+        timestamp = observed_at or time.time()
+        updated = 0
+        for action in actions:
+            metadata = action.get("metadata")
+            if isinstance(metadata, str):
+                try:
+                    metadata = json.loads(metadata)
+                except json.JSONDecodeError:
+                    metadata = {}
+            metadata = metadata if isinstance(metadata, dict) else {}
+            samples = metadata.get("recovery_samples")
+            samples = samples if isinstance(samples, list) else []
+            samples.append({
+                "risk_score": max(0.0, min(1.0, float(risk_score))),
+                "observed_at": timestamp,
+                "source": "device_telemetry",
+            })
+            metadata["recovery_samples"] = samples[-60:]
+            await db.execute(
+                """
+                UPDATE prediction_actions
+                SET metadata = ?
+                WHERE execution_id = ?
+                """,
+                (json.dumps(metadata), action["execution_id"]),
+            )
+            updated += 1
+        if updated:
+            await db.commit()
+        return updated
+    except (TypeError, ValueError, OSError, json.JSONDecodeError) as e:
+        log.error("record_recovery_samples_for_device: %s", e)
+        return 0
+
+
 async def load_active_predictions() -> list[dict]:
     db = await get_db()
     if not db:
