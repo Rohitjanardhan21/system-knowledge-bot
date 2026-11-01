@@ -218,6 +218,10 @@ class RemoteInferenceManager:
             "model_scope": f"{workspace_id or 'global'}:{device_id}",
             "model_source": "shared_fallback",
             "model_version": getattr(self.engine, "model_version", "shared-v1"),
+            "training_window_samples": getattr(
+                self.engine, "training_window_samples", 0
+            ),
+            "model_trained_at": getattr(self.engine, "model_trained_at", None),
             "drift_score": state.drift_score,
             "drift_status": (
                 "elevated" if state.drift_score >= 0.25 else "stable"
@@ -247,6 +251,10 @@ class RemoteInferenceManager:
             "model_scope": f"{workspace_id or 'global'}:{device_id}",
             "model_source": "shared_fallback",
             "model_version": getattr(self.engine, "model_version", "shared-v1"),
+            "training_window_samples": getattr(
+                self.engine, "training_window_samples", 0
+            ),
+            "model_trained_at": getattr(self.engine, "model_trained_at", None),
             "drift_score": state.drift_score,
             "drift_status": (
                 "elevated" if state.drift_score >= 0.25 else "stable"
