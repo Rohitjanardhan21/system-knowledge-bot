@@ -4188,6 +4188,7 @@ async def verify_action_execution(
     _require_operator(principal)
     from backend.core.storage.db import (
         load_prediction_action,
+        save_prediction_outcome,
         save_prediction_action,
     )
 
@@ -4308,6 +4309,20 @@ async def verify_action_execution(
             detail="Action verified but learning update failed",
         ) from exc
 
+    prediction_outcome_recorded = False
+    if (
+        action.get("prediction_id")
+        and prevention_confidence == "high"
+    ):
+        prediction_outcome_recorded = await save_prediction_outcome({
+            "prediction_id": action["prediction_id"],
+            "outcome": "prevented",
+            "false_positive": False,
+            "false_negative": False,
+            "prevented": True,
+            "lead_time_seconds": None,
+        })
+
     return {
         "execution_id": execution_id,
         "status": action["status"],
@@ -4323,6 +4338,7 @@ async def verify_action_execution(
         "recovery_sample_count": len(recovery_samples),
         "peak_recovery_risk": peak_recovery_risk,
         "average_recovery_risk": average_recovery_risk,
+        "prediction_outcome_recorded": prediction_outcome_recorded,
     }
 
 
