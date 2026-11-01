@@ -2745,6 +2745,7 @@ async def acknowledge_prediction(
 async def resolve_prediction(
     pred_id: str,
     was_correct: bool,
+    prevented: bool = False,
     principal: dict = Depends(require_scope("write")),
 ):
     _require_operator(principal)
@@ -2819,16 +2820,17 @@ async def resolve_prediction(
 
         await save_prediction_outcome({
             "prediction_id": pred_id,
-            "outcome": "correct" if was_correct else "incorrect",
+            "outcome": "prevented" if prevented else ("correct" if was_correct else "incorrect"),
             "lead_time_seconds": row.get("lead_time_seconds"),
-            "false_positive": not was_correct,
+            "false_positive": not was_correct and not prevented,
             "false_negative": False,
-            "prevented": False,
+            "prevented": prevented,
         })
 
         return {
             "resolved": pred_id,
             "was_correct": was_correct,
+            "prevented": prevented,
             "found": True,
             "persisted_only": True,
         }
@@ -2867,16 +2869,17 @@ async def resolve_prediction(
 
     await save_prediction_outcome({
         "prediction_id": pred_id,
-        "outcome": "correct" if was_correct else "incorrect",
+        "outcome": "prevented" if prevented else ("correct" if was_correct else "incorrect"),
         "lead_time_seconds": getattr(pred, "minutes_remaining", 0) * 60,
-        "false_positive": not was_correct,
+        "false_positive": not was_correct and not prevented,
         "false_negative": False,
-        "prevented": False,
+        "prevented": prevented,
     })
 
     return {
         "resolved": pred_id,
         "was_correct": was_correct,
+        "prevented": prevented,
         "found": True,
     }
 

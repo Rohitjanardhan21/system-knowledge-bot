@@ -1,4 +1,5 @@
 from backend.core.actions.action_executor import ACTIONS, AUTONOMOUS_ALLOWED_ACTIONS
+import backend.decision_engine_v2 as decision_engine_v2
 from backend.decision_engine_v2 import DecisionEngineV2
 
 
@@ -75,3 +76,72 @@ def test_process_kill_is_never_auto_executable():
 
         assert decision["auto_execute"] is False
         assert decision["requires_confirmation"] is True
+
+
+def test_stale_evidence_disables_autonomous_execution(monkeypatch):
+    engine = DecisionEngineV2.__new__(DecisionEngineV2)
+    engine.agent = type(
+        "AgentStub",
+        (),
+        {
+            "epsilon": 0.0,
+            "encode_state": lambda self, metrics: "state",
+            "select_action": lambda self, state: "clear_temp",
+        },
+    )()
+    engine.policy_engine = type(
+        "PolicyStub",
+        (),
+        {"get_best_action": lambda self, state: "clear_temp"},
+    )()
+    engine.simulator = type(
+        "SimulatorStub",
+        (),
+        {"find_best_action": lambda self, metrics, actions: ("clear_temp", [])},
+    )()
+    engine.causal_engine = type(
+        "CausalStub",
+        (),
+        {
+            "detect": lambda self, metrics, baselines, processes, multimodal: {
+                "primary_cause": {
+                    "type": "disk_pressure",
+                    "recommended_action": "clear_temp",
+                },
+                "system_risk": 0.9,
+            }
+        },
+    )()
+    engine.causal_action_map = {
+        "disk_pressure": {"action": "clear_temp", "mode": "remediation"},
+    }
+
+    learning = type(
+        "LearningStub",
+        (),
+        {
+            "get_action_weight": lambda self, action: 0.9,
+            "get_action_stats": lambda self, action: {"weight": 0.9},
+        },
+    )()
+    monkeypatch.setattr(decision_engine_v2, "get_learning_engine", lambda workspace_id: learning)
+    monkeypatch.setattr(
+        decision_engine_v2,
+        "get_system_profile",
+        lambda: {"memory": {"total_gb": 8}, "gpu": []},
+    )
+
+    result = engine.decide(
+        {
+            "cpu": 20,
+            "memory": 30,
+            "disk": 90,
+            "collection": {"state": "stale", "sample_age_seconds": 45},
+        },
+        {},
+    )
+
+    assert result["auto_execute"] is False
+    assert result["requires_confirmation"] is True
+    assert result["confidence"] <= 0.55
+    assert result["evidence_quality"]["autonomous_action_allowed"] is False

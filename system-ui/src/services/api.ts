@@ -154,7 +154,11 @@ export interface PredictionAccuracy {
   incorrect_predictions?: number;
   false_positives?: number;
   false_negatives?: number;
+  prevented_predictions?: number;
   accuracy?: number | null;
+  prevention_rate?: number | null;
+  false_positive_rate?: number | null;
+  false_negative_rate?: number | null;
   average_lead_time_seconds?: number | null;
 }
 
@@ -174,12 +178,13 @@ export async function acknowledgeCognitivePrediction(id: string) {
 
 export async function resolveCognitivePrediction(
   id: string,
-  wasCorrect: boolean
+  wasCorrect: boolean,
+  prevented = false,
 ) {
   const { data } = await api.post(
     `/cognitive/predictions/${encodeURIComponent(id)}/resolve`,
     undefined,
-    { params: { was_correct: wasCorrect } }
+    { params: { was_correct: wasCorrect, prevented } }
   );
   return data;
 }

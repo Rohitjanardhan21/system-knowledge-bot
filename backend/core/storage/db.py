@@ -1096,6 +1096,7 @@ async def load_prediction_accuracy() -> dict:
                     AS incorrect_predictions,
                 COALESCE(SUM(false_positive), 0) AS false_positives,
                 COALESCE(SUM(false_negative), 0) AS false_negatives,
+                COALESCE(SUM(prevented), 0) AS prevented_predictions,
                 AVG(lead_time_seconds) AS average_lead_time_seconds
             FROM prediction_outcomes
             """
@@ -1117,6 +1118,22 @@ async def load_prediction_accuracy() -> dict:
             "incorrect_predictions": int(outcomes["incorrect_predictions"] or 0),
             "false_positives": int(outcomes["false_positives"] or 0),
             "false_negatives": int(outcomes["false_negatives"] or 0),
+            "prevented_predictions": int(outcomes["prevented_predictions"] or 0),
+            "prevention_rate": (
+                round(int(outcomes["prevented_predictions"] or 0) / resolved, 4)
+                if resolved
+                else None
+            ),
+            "false_positive_rate": (
+                round(int(outcomes["false_positives"] or 0) / resolved, 4)
+                if resolved
+                else None
+            ),
+            "false_negative_rate": (
+                round(int(outcomes["false_negatives"] or 0) / resolved, 4)
+                if resolved
+                else None
+            ),
             "accuracy": round(correct / resolved, 4) if resolved else None,
             "average_lead_time_seconds": (
                 round(float(outcomes["average_lead_time_seconds"]), 1)

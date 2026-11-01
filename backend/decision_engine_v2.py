@@ -325,6 +325,28 @@ class DecisionEngineV2:
             auto_execute = False
             reason = f"{reason} → low learned reliability requires confirmation"
 
+        collection = metrics.get("collection")
+        collection = collection if isinstance(collection, dict) else {}
+        sample_age = metrics.get("sample_age_seconds", collection.get("sample_age_seconds"))
+        quality_status = str(
+            metrics.get("data_quality_status")
+            or collection.get("state")
+            or "unknown"
+        ).lower()
+        try:
+            sample_age = float(sample_age) if sample_age is not None else None
+        except (TypeError, ValueError):
+            sample_age = None
+
+        # A stale or explicitly degraded sample can still be displayed and
+        # explained, but it is not sufficient evidence for autonomous action.
+        evidence_degraded = quality_status in {"stale", "stopped", "degraded", "unavailable"}
+        evidence_stale = sample_age is not None and sample_age > 30
+        if evidence_degraded or evidence_stale:
+            auto_execute = False
+            confidence = min(confidence, 0.55)
+            reason = f"{reason} → stale or degraded evidence requires confirmation"
+
         # -------------------------------------------------
         # 🧠 BUILD DECISION
         # -------------------------------------------------
@@ -349,6 +371,11 @@ class DecisionEngineV2:
                 "workspace_id": workspace_id,
                 "learning_weight": learning_weight,
                 "learning": learning_stats,
+                "evidence_quality": {
+                    "status": quality_status,
+                    "sample_age_seconds": sample_age,
+                    "autonomous_action_allowed": not (evidence_degraded or evidence_stale),
+                },
                 "caused_by": primary_cause.get("caused_by"),
                 "impact_chain": primary_cause.get("impact_chain", []),
                 "application_attribution": application_attribution

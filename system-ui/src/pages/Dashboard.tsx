@@ -2510,6 +2510,15 @@ export default function Dashboard({ onLogout }: DashboardProps) {
                 icon="◎"
                 tooltip="Predictions waiting for an outcome"
               />
+              <MetricCard
+                label="Prevented"
+                value={String(predictionAccuracy.prevented_predictions ?? 0)}
+                subtitle={predictionAccuracy.prevention_rate == null
+                  ? "Verified prevention outcomes"
+                  : `${(predictionAccuracy.prevention_rate * 100).toFixed(1)}% of outcomes`}
+                icon="✓"
+                tooltip="Predictions followed by a verified preventive intervention"
+              />
             </div>
           </Section>
         )}
@@ -2960,7 +2969,7 @@ export default function Dashboard({ onLogout }: DashboardProps) {
                             onClick={async () => {
                               try {
                                 setPredictionBusy(prediction.id);
-                                await resolveCognitivePrediction(prediction.id, true);
+                                await resolveCognitivePrediction(prediction.id, true, true);
                                 const data = await fetchCognitivePredictions();
                                 setCognitivePredictions(Array.isArray(data) ? data : []);
                               } catch (error) {
@@ -2981,7 +2990,7 @@ export default function Dashboard({ onLogout }: DashboardProps) {
                               fontSize: "9px",
                             }}
                           >
-                            CORRECT
+                          PREVENTED
                           </button>
 
                           <button
