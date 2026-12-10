@@ -59,6 +59,7 @@ from backend.core.storage.db import (
     save_alert, save_event, load_alerts, load_events, maybe_save_snapshot,
     load_snapshots, load_snapshot_rollups, db_info, close_db,
     snapshot_retention_days, save_incident, load_incidents, load_incident,
+    update_incident_workflow,
     load_prediction_accuracy,
     acknowledge_alert, snooze_alert, unsnooze_alert,
     save_process_suppression, remove_process_suppression,
@@ -168,6 +169,8 @@ def _stored_incident_response(row: dict) -> dict:
         except _json.JSONDecodeError:
             metadata = {}
     metadata = metadata if isinstance(metadata, dict) else {}
+    workflow = metadata.get("workflow")
+    workflow = workflow if isinstance(workflow, dict) else {}
     occurred_at = row.get("occurred_at") or row.get("detected_at")
     return {
         "incident_id": row.get("incident_id"),
@@ -186,7 +189,9 @@ def _stored_incident_response(row: dict) -> dict:
         "timeline": [],
         "plain_timeline": row.get("evidence"),
         "likely_contributors": metadata.get("likely_contributors", []),
-        "status": row.get("status"),
+        "status": workflow.get("status") or row.get("status"),
+        "assignee": workflow.get("assignee") or "",
+        "notes": workflow.get("notes") if isinstance(workflow.get("notes"), list) else [],
         "severity": row.get("severity"),
         "device_id": row.get("device_id"),
     }
@@ -1407,11 +1412,17 @@ app.include_router(
 )
 
 _ALLOWED_ORIGIN = os.environ.get("ALLOWED_ORIGIN", "")
-_origins = (
-    [o.strip() for o in _ALLOWED_ORIGIN.split(",")]
-    if _ALLOWED_ORIGIN != "*"
-    else ["*"]
-)
+if _ALLOWED_ORIGIN == "*":
+    _origins = ["*"]
+elif _ALLOWED_ORIGIN.strip():
+    _origins = [o.strip() for o in _ALLOWED_ORIGIN.split(",") if o.strip()]
+elif os.environ.get("ENV", "").strip().lower() in {"dev", "development"}:
+    _origins = [
+        "http://127.0.0.1:5173",
+        "http://localhost:5173",
+    ]
+else:
+    _origins = []
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_origins,
@@ -1510,11 +1521,22 @@ _ADMIN_USER = _read_secret("CVIS_ADMIN_USER")
 _ADMIN_PASS = _read_secret("CVIS_ADMIN_PASS")
 LOGIN_FAILURE_LIMIT = 5
 LOGIN_FAILURE_WINDOW_S = 60
+DEMO_LOGIN_LIMIT = 20
+DEMO_LOGIN_WINDOW_S = 60
 _USERS = (
     {_ADMIN_USER: _ADMIN_PASS}
     if _ADMIN_USER and _ADMIN_PASS
     else {}
 )
+
+
+def _demo_access_enabled() -> bool:
+    return os.environ.get("CVIS_DEMO_ACCESS", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
 
 
 async def _enforce_auth_rate_limit(
@@ -1745,6 +1767,30 @@ async def login(req: LoginRequest, request: Request):
             "token_type": "bearer", "expires_in": pair.expires_in}
 
 
+@app.get("/auth/options", tags=["Auth"])
+async def auth_options():
+    return {"demo_access_enabled": _demo_access_enabled()}
+
+
+@app.post("/auth/demo", tags=["Auth"])
+async def start_demo_session(request: Request):
+    if not _demo_access_enabled():
+        raise HTTPException(404, "Demo access is not enabled")
+    await _enforce_auth_rate_limit(
+        request,
+        "demo-entry",
+        limit=DEMO_LOGIN_LIMIT,
+        window_seconds=DEMO_LOGIN_WINDOW_S,
+    )
+    pair = issue_token_pair("demo-viewer", scope="read", demo=True)
+    return {
+        "access_token": pair.access_token,
+        "refresh_token": pair.refresh_token,
+        "token_type": "bearer",
+        "expires_in": pair.expires_in,
+    }
+
+
 @app.get("/auth/me", tags=["Auth"])
 async def current_account(principal: dict = Depends(require_scope("read"))):
     return {
@@ -1791,11 +1837,24 @@ async def os_status(
 ):
     cached = await get_cached_metrics()
     status = _collection_status()
+    model_quality = get_remote_inference().quality(
+        principal.get("workspace_id", "global")
+    )
+    model_versions = get_registry().list_versions("ensemble")
+    model_quality.update({
+        "rollback_available": len(model_versions) >= 2,
+        "rollback_policy": (
+            "manual_review_required"
+            if len(model_versions) >= 2
+            else "no_previous_version"
+        ),
+    })
     payload = dict(cached or _last_metrics)
     payload.update({
         "ps_available": PS_OK,
         "system_identity": _system_identity(),
         "collection": status,
+        "model_quality": model_quality,
         "memory_pressure_forecast": _memory_pressure_forecast(time.time()),
         "data_quality": {
             "status": status["state"],
@@ -1941,11 +2000,20 @@ async def activate_version(
     principal: dict = Depends(require_scope("admin")),
 ):
     _require_operator(principal)
+    gate = get_registry().evaluate_activation(model_name, version_id)
+    if not gate["eligible"]:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "message": "Model failed activation quality gate",
+                "evaluation": gate,
+            },
+        )
     state = get_registry().activate(model_name, version_id)
     if not state:
         raise HTTPException(404, "Version not found")
     get_engine().load_state_dict(state)
-    return {"activated": version_id}
+    return {"activated": version_id, "evaluation": gate}
 
 @app.post("/models/rollback/{model_name}", tags=["Versioning"], dependencies=[Depends(require_scope("admin"))])
 async def rollback(
@@ -2565,6 +2633,16 @@ async def cognitive_prediction_accuracy(
     return await load_prediction_accuracy()
 
 
+def _calibration_error_from_snapshot(snapshot: dict) -> float | None:
+    calibration = snapshot.get("calibration", [])
+    errors = [
+        float(bucket.get("calibration_error", 0.0))
+        for bucket in calibration
+        if isinstance(bucket, dict)
+    ]
+    return max(errors) if errors else None
+
+
 @app.get(
     "/cognitive/debug/matcher",
     tags=["Cognitive"],
@@ -2734,6 +2812,7 @@ async def acknowledge_prediction(
 async def resolve_prediction(
     pred_id: str,
     was_correct: bool,
+    prevented: bool = False,
     principal: dict = Depends(require_scope("write")),
 ):
     _require_operator(principal)
@@ -2808,16 +2887,23 @@ async def resolve_prediction(
 
         await save_prediction_outcome({
             "prediction_id": pred_id,
-            "outcome": "correct" if was_correct else "incorrect",
+            "outcome": "prevented" if prevented else ("correct" if was_correct else "incorrect"),
             "lead_time_seconds": row.get("lead_time_seconds"),
-            "false_positive": not was_correct,
+            "false_positive": not was_correct and not prevented,
             "false_negative": False,
-            "prevented": False,
+            "prevented": prevented,
         })
+        from backend.decision_engine_v2 import set_confidence_calibration_error
+
+        accuracy_snapshot = await load_prediction_accuracy()
+        set_confidence_calibration_error(
+            _calibration_error_from_snapshot(accuracy_snapshot)
+        )
 
         return {
             "resolved": pred_id,
             "was_correct": was_correct,
+            "prevented": prevented,
             "found": True,
             "persisted_only": True,
         }
@@ -2856,16 +2942,23 @@ async def resolve_prediction(
 
     await save_prediction_outcome({
         "prediction_id": pred_id,
-        "outcome": "correct" if was_correct else "incorrect",
+        "outcome": "prevented" if prevented else ("correct" if was_correct else "incorrect"),
         "lead_time_seconds": getattr(pred, "minutes_remaining", 0) * 60,
-        "false_positive": not was_correct,
+        "false_positive": not was_correct and not prevented,
         "false_negative": False,
-        "prevented": False,
+        "prevented": prevented,
     })
+    from backend.decision_engine_v2 import set_confidence_calibration_error
+
+    accuracy_snapshot = await load_prediction_accuracy()
+    set_confidence_calibration_error(
+        _calibration_error_from_snapshot(accuracy_snapshot)
+    )
 
     return {
         "resolved": pred_id,
         "was_correct": was_correct,
+        "prevented": prevented,
         "found": True,
     }
 
@@ -3106,6 +3199,52 @@ async def replay_incident(
             },
         },
     }
+
+
+class IncidentWorkflowUpdate(BaseModel):
+    status: str | None = None
+    assignee: str | None = None
+    note: str | None = None
+
+
+@app.patch(
+    "/cognitive/incidents/{incident_id}/workflow",
+    tags=["Cognitive"],
+    dependencies=[Depends(require_scope("write"))],
+)
+async def update_incident_workflow_route(
+    incident_id: str,
+    payload: IncidentWorkflowUpdate,
+    principal: dict = Depends(require_scope("write")),
+):
+    if payload.status is None and payload.assignee is None and payload.note is None:
+        raise HTTPException(422, "At least one workflow field is required")
+    if payload.status is not None and payload.status not in {"open", "investigating", "resolved"}:
+        raise HTTPException(422, "Unsupported incident status")
+    if payload.assignee is not None and len(payload.assignee.strip()) > 160:
+        raise HTTPException(422, "Assignee is too long")
+    if payload.note is not None and not payload.note.strip():
+        raise HTTPException(422, "Note cannot be empty")
+    if payload.note is not None and len(payload.note) > 2000:
+        raise HTTPException(422, "Note is too long")
+
+    device_ids = _workspace_device_ids(principal)
+    if device_ids is None:
+        raise HTTPException(
+            409,
+            "Incident workflow updates are available for persisted workspace incidents",
+        )
+
+    updated = await update_incident_workflow(
+        incident_id,
+        status=payload.status,
+        assignee=payload.assignee,
+        note=payload.note,
+        device_ids=device_ids,
+    )
+    if not updated:
+        raise HTTPException(404, "Incident not found")
+    return _stored_incident_response(updated)
 
 @app.get(
     "/cognitive/postmortem/{event_id}",
@@ -3851,14 +3990,24 @@ async def receive_device_metrics(
         "status": "online",
     }
 
-    # Run inference against the shared active model while keeping
-    # temporal/EMA state isolated to this device.
+    # Run inference against the shared fallback model while keeping
+    # temporal/EMA state isolated to this workspace and device.
     try:
         ml = get_remote_inference().score(
             device_id,
             payload.metrics,
+            workspace_id=principal.get("workspace_id", "global"),
         )
         device["ml"] = ml
+        from backend.core.storage.db import record_recovery_samples_for_device
+
+        device["recovery_samples_recorded"] = (
+            await record_recovery_samples_for_device(
+                device_id,
+                float(ml.get("ensemble_score", 0.0)),
+                observed_at=payload.timestamp,
+            )
+        )
 
         # Evaluate this remote device independently from local backend alerts.
         alert_metrics = {
@@ -3946,6 +4095,19 @@ except Exception as _ae:
     log.warning("Action executor unavailable: %s", _ae)
     ACTIONS_OK = False
 
+class ActionVerificationPayload(BaseModel):
+    verified: bool
+    note: Optional[str] = Field(default=None, max_length=2000)
+    rolled_back: bool = False
+    post_action_risk: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+    recovery_window_seconds: Optional[float] = Field(default=None, ge=0.0)
+
+
+class ActionRecoverySamplePayload(BaseModel):
+    risk_score: float = Field(ge=0.0, le=1.0)
+    observed_at: Optional[float] = None
+
+
 @app.get("/actions/available", tags=["Actions"])
 async def list_available_actions(
     failure_type: Optional[str] = None,
@@ -3960,13 +4122,304 @@ async def list_available_actions(
 @app.post("/actions/execute", tags=["Actions"], dependencies=[Depends(require_scope("admin"))])
 async def run_action(
     action_id: str,
+    prediction_id: Optional[str] = None,
+    pre_action_risk: Optional[float] = None,
     principal: dict = Depends(require_scope("admin")),
 ):
     _require_operator(principal)
     if not ACTIONS_OK:
         return {"success": False, "error": "Action executor not available"}
-    result = await asyncio.get_event_loop().run_in_executor(None, _execute_action, action_id)
-    return result
+    import uuid
+
+    from backend.core.storage.db import get_db, save_prediction_action
+
+    if prediction_id and pre_action_risk is None:
+        db = await get_db()
+        if not db:
+            raise HTTPException(status_code=503, detail="Database unavailable")
+        async with db.execute(
+            "SELECT risk_score FROM predictions WHERE prediction_id = ?",
+            (prediction_id,),
+        ) as cur:
+            prediction_row = await cur.fetchone()
+        if prediction_row is None:
+            raise HTTPException(status_code=404, detail="Prediction not found")
+        pre_action_risk = prediction_row["risk_score"]
+
+    execution_id = uuid.uuid4().hex
+    started_at = time.time()
+    await save_prediction_action({
+        "execution_id": execution_id,
+        "prediction_id": prediction_id,
+        "action_id": action_id,
+        "status": "started",
+        "started_at": started_at,
+        "metadata": {
+            "pre_action_risk": pre_action_risk,
+        },
+    })
+
+    try:
+        result = await asyncio.get_event_loop().run_in_executor(
+            None,
+            _execute_action,
+            action_id,
+        )
+        completed_at = time.time()
+        success = bool(isinstance(result, dict) and result.get("success"))
+        await save_prediction_action({
+            "execution_id": execution_id,
+            "prediction_id": prediction_id,
+            "action_id": action_id,
+            "status": "completed" if success else "failed",
+            "started_at": started_at,
+            "completed_at": completed_at,
+            "result": result,
+            "metadata": {
+                "pre_action_risk": pre_action_risk,
+            },
+        })
+        response = dict(result) if isinstance(result, dict) else {
+            "success": success,
+            "result": result,
+        }
+        return {
+            **response,
+            "execution_id": execution_id,
+            "prediction_id": prediction_id,
+            "status": "completed" if success else "failed",
+        }
+    except Exception as exc:
+        await save_prediction_action({
+            "execution_id": execution_id,
+            "prediction_id": prediction_id,
+            "action_id": action_id,
+            "status": "failed",
+            "started_at": started_at,
+            "completed_at": time.time(),
+            "result": {"error": str(exc)},
+        })
+        log.exception("Action execution failed: %s", execution_id)
+        raise HTTPException(status_code=500, detail="Action execution failed") from exc
+
+
+@app.post(
+    "/actions/executions/{execution_id}/samples",
+    tags=["Actions"],
+    dependencies=[Depends(require_scope("admin"))],
+)
+async def record_action_recovery_sample(
+    execution_id: str,
+    payload: ActionRecoverySamplePayload,
+    principal: dict = Depends(require_scope("admin")),
+):
+    _require_operator(principal)
+    from backend.core.storage.db import (
+        load_prediction_action,
+        save_prediction_action,
+    )
+
+    action = await load_prediction_action(execution_id)
+    if action is None:
+        raise HTTPException(status_code=404, detail="Action execution not found")
+    if action.get("status") in {"verified", "rolled_back"}:
+        raise HTTPException(status_code=409, detail="Action execution already verified")
+
+    metadata = action.get("metadata")
+    if isinstance(metadata, str):
+        try:
+            metadata = _json.loads(metadata)
+        except _json.JSONDecodeError:
+            metadata = {}
+    metadata = metadata if isinstance(metadata, dict) else {}
+    samples = metadata.get("recovery_samples")
+    samples = samples if isinstance(samples, list) else []
+    samples.append({
+        "risk_score": payload.risk_score,
+        "observed_at": payload.observed_at or time.time(),
+    })
+    metadata["recovery_samples"] = samples[-60:]
+    action["metadata"] = metadata
+    if not await save_prediction_action(action):
+        raise HTTPException(status_code=503, detail="Could not persist recovery sample")
+
+    return {
+        "execution_id": execution_id,
+        "samples": len(metadata["recovery_samples"]),
+        "latest_risk": payload.risk_score,
+    }
+
+
+@app.post(
+    "/actions/executions/{execution_id}/verify",
+    tags=["Actions"],
+    dependencies=[Depends(require_scope("admin"))],
+)
+async def verify_action_execution(
+    execution_id: str,
+    payload: ActionVerificationPayload,
+    principal: dict = Depends(require_scope("admin")),
+):
+    _require_operator(principal)
+    from backend.core.storage.db import (
+        load_prediction_action,
+        save_prediction_outcome,
+        save_prediction_action,
+    )
+
+    action = await load_prediction_action(execution_id)
+    if action is None:
+        raise HTTPException(status_code=404, detail="Action execution not found")
+    if action.get("status") not in {"completed", "failed", "verified", "rolled_back"}:
+        raise HTTPException(status_code=409, detail="Action execution is not complete")
+    if action.get("verified_at") is not None or action.get("rolled_back_at") is not None:
+        raise HTTPException(status_code=409, detail="Action execution already verified")
+
+    now = time.time()
+    metadata = action.get("metadata")
+    if isinstance(metadata, str):
+        try:
+            metadata = _json.loads(metadata)
+        except _json.JSONDecodeError:
+            metadata = {}
+    metadata = metadata if isinstance(metadata, dict) else {}
+    pre_action_risk = metadata.get("pre_action_risk")
+    recovery_samples = [
+        sample for sample in metadata.get("recovery_samples", [])
+        if isinstance(sample, dict) and sample.get("risk_score") is not None
+    ]
+    post_action_risk = payload.post_action_risk
+    recovery_sample_source = "manual"
+    peak_recovery_risk = None
+    average_recovery_risk = None
+    if post_action_risk is None and recovery_samples:
+        sample_risks = [float(sample["risk_score"]) for sample in recovery_samples]
+        average_recovery_risk = round(sum(sample_risks) / len(sample_risks), 4)
+        peak_recovery_risk = round(max(sample_risks), 4)
+        post_action_risk = average_recovery_risk
+        recovery_sample_source = "recovery_window"
+    if post_action_risk is None:
+        latest_metrics = await get_cached_metrics() or _last_metrics
+        if isinstance(latest_metrics, dict) and latest_metrics:
+            values = [
+                latest_metrics.get("anomaly_score"),
+                latest_metrics.get("cpu_percent", latest_metrics.get("cpu")),
+                latest_metrics.get("memory_percent", latest_metrics.get("memory")),
+                latest_metrics.get("disk_percent", latest_metrics.get("disk")),
+            ]
+            numeric_values = []
+            for value in values:
+                try:
+                    if value is not None:
+                        numeric_values.append(float(value))
+                except (TypeError, ValueError):
+                    continue
+            if numeric_values:
+                normalized = [
+                    value if value <= 1 else value / 100
+                    for value in numeric_values
+                ]
+                post_action_risk = round(max(0.0, min(1.0, max(normalized))), 4)
+                recovery_sample_source = "latest_telemetry"
+    risk_reduction = None
+    if pre_action_risk is not None and post_action_risk is not None:
+        risk_reduction = round(
+            max(-1.0, min(1.0, float(pre_action_risk) - post_action_risk)),
+            4,
+        )
+    sustained_recovery = (
+        len(recovery_samples) >= 3
+        and (payload.recovery_window_seconds or 0) >= 30
+    )
+    prevention_confidence = (
+        "high"
+        if payload.verified and risk_reduction is not None
+        and risk_reduction >= 0.1 and sustained_recovery
+        else "low" if payload.verified
+        else "unverified"
+    )
+    action["status"] = "rolled_back" if payload.rolled_back else "verified"
+    action["verified_at"] = now
+    action["rolled_back_at"] = now if payload.rolled_back else None
+    action["verification"] = {
+        "verified": payload.verified,
+        "note": payload.note,
+        "post_action_risk": post_action_risk,
+        "recovery_window_seconds": payload.recovery_window_seconds,
+        "risk_reduction": risk_reduction,
+        "prevention_confidence": prevention_confidence,
+        "recovery_sample_source": recovery_sample_source,
+        "recovery_sample_count": len(recovery_samples),
+        "peak_recovery_risk": peak_recovery_risk,
+        "average_recovery_risk": average_recovery_risk,
+    }
+    if not await save_prediction_action(action):
+        raise HTTPException(status_code=503, detail="Could not persist action verification")
+
+    try:
+        from backend.core.learning_engine import get_learning_engine
+
+        learning_status = "partial" if (
+            payload.rolled_back
+            or (
+                payload.verified
+            and (
+                risk_reduction is None
+                or risk_reduction < 0.1
+                or not sustained_recovery
+            )
+            )
+        ) else ("success" if payload.verified else "failed")
+        get_learning_engine(
+            principal.get("workspace_id", "global")
+        ).record_outcome(
+            action.get("action_id"),
+            {"status": learning_status, "verified": payload.verified},
+            trusted=True,
+        )
+    except (RuntimeError, ValueError) as exc:
+        log.error("Failed to update learning from %s: %s", execution_id, exc)
+        raise HTTPException(
+            status_code=503,
+            detail="Action verified but learning update failed",
+        ) from exc
+
+    prediction_outcome_recorded = False
+    if (
+        action.get("prediction_id")
+        and prevention_confidence == "high"
+    ):
+        prediction_id = action["prediction_id"]
+        prediction_outcome_recorded = await save_prediction_outcome({
+            "prediction_id": prediction_id,
+            "outcome": "prevented",
+            "false_positive": False,
+            "false_negative": False,
+            "prevented": True,
+            "lead_time_seconds": None,
+        })
+        if prediction_outcome_recorded:
+            from backend.core.storage.db import mark_prediction_resolved
+
+            await mark_prediction_resolved(prediction_id)
+
+    return {
+        "execution_id": execution_id,
+        "status": action["status"],
+        "verified": payload.verified,
+        "rolled_back": payload.rolled_back,
+        "verified_at": now,
+        "learning_updated": True,
+        "pre_action_risk": pre_action_risk,
+        "post_action_risk": post_action_risk,
+        "risk_reduction": risk_reduction,
+        "prevention_confidence": prevention_confidence,
+        "recovery_sample_source": recovery_sample_source,
+        "recovery_sample_count": len(recovery_samples),
+        "peak_recovery_risk": peak_recovery_risk,
+        "average_recovery_risk": average_recovery_risk,
+        "prediction_outcome_recorded": prediction_outcome_recorded,
+    }
 
 
 @app.post("/judgment/actions/{action_id}/resolve-escalation", tags=["Actions"])

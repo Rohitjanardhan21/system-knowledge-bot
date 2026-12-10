@@ -3,6 +3,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 
+from backend.core.auth import auth as auth_module
 import backend.main as main
 
 
@@ -34,7 +35,7 @@ def login_client(monkeypatch):
     monkeypatch.setattr(
         main,
         "issue_token_pair",
-        lambda username, scope: SimpleNamespace(
+        lambda username, scope, demo=False: SimpleNamespace(
             access_token="test-access-token",
             refresh_token="test-refresh-token",
             expires_in=900,
@@ -110,6 +111,62 @@ def test_login_fails_closed_when_redis_is_unavailable(
     )
 
     assert response.status_code == 503
+
+
+def test_demo_access_is_disabled_by_default(login_client, monkeypatch):
+    monkeypatch.delenv("CVIS_DEMO_ACCESS", raising=False)
+
+    assert login_client.get("/auth/options").json() == {
+        "demo_access_enabled": False
+    }
+    response = login_client.post("/auth/demo")
+    assert response.status_code == 404
+
+
+def test_demo_access_issues_a_rate_limited_read_token(
+    login_client, monkeypatch
+):
+    monkeypatch.setenv("CVIS_DEMO_ACCESS", "true")
+    redis = RedisCounterStub()
+    monkeypatch.setattr(main, "get_redis", async_return(redis))
+    issued = {}
+
+    def issue_pair(username, scope, demo=False):
+        issued.update(username=username, scope=scope, demo=demo)
+        return SimpleNamespace(
+            access_token="demo-access-token",
+            refresh_token="demo-refresh-token",
+            expires_in=900,
+        )
+
+    monkeypatch.setattr(main, "issue_token_pair", issue_pair)
+
+    response = login_client.post("/auth/demo")
+
+    assert response.status_code == 200
+    assert response.json()["access_token"] == "demo-access-token"
+    assert issued == {"username": "demo-viewer", "scope": "read", "demo": True}
+    assert len(redis.keys) == 1
+    assert ":demo-entry:" in redis.keys[0]
+
+
+def test_demo_token_cannot_use_write_methods(login_client, monkeypatch):
+    async def verify_demo_token(_token):
+        return {"sub": "demo-viewer", "scope": "read", "demo": True}
+
+    monkeypatch.setattr(auth_module, "_verify_jwt", verify_demo_token)
+    headers = {"Authorization": "Bearer demo-access-token"}
+
+    read_response = login_client.get("/auth/me", headers=headers)
+    write_response = login_client.post(
+        "/diagnostics/analyze",
+        headers=headers,
+        json={"content": "sample error"},
+    )
+
+    assert read_response.status_code == 200
+    assert write_response.status_code == 403
+    assert write_response.json()["detail"] == "Demo sessions are read-only"
 
 
 @pytest.mark.parametrize("invalid_count", [True, False, "5", None, 5.0])

@@ -178,6 +178,23 @@ CREATE TABLE IF NOT EXISTS prediction_outcomes (
 
 CREATE INDEX IF NOT EXISTS idx_prediction_outcomes_incident
 ON prediction_outcomes(incident_id);
+
+CREATE TABLE IF NOT EXISTS prediction_actions (
+    execution_id       TEXT PRIMARY KEY,
+    prediction_id      TEXT,
+    action_id          TEXT NOT NULL,
+    status              TEXT NOT NULL,
+    started_at         REAL NOT NULL,
+    completed_at       REAL,
+    verified_at        REAL,
+    rolled_back_at     REAL,
+    result             TEXT,
+    verification       TEXT,
+    metadata           TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_prediction_actions_prediction
+ON prediction_actions(prediction_id, started_at DESC);
 """
 
 # ─────────────────────────────────────────────────────────
@@ -954,6 +971,132 @@ async def save_prediction_outcome(outcome: dict) -> bool:
         return False
 
 
+async def save_prediction_action(action: dict) -> bool:
+    db = await get_db()
+    if not db:
+        return False
+    try:
+        await db.execute("""
+            INSERT OR REPLACE INTO prediction_actions (
+                execution_id, prediction_id, action_id, status, started_at,
+                completed_at, verified_at, rolled_back_at, result,
+                verification, metadata
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            action.get("execution_id"),
+            action.get("prediction_id"),
+            action.get("action_id"),
+            action.get("status", "started"),
+            action.get("started_at", time.time()),
+            action.get("completed_at"),
+            action.get("verified_at"),
+            action.get("rolled_back_at"),
+            json.dumps(action.get("result")) if isinstance(action.get("result"), (dict, list)) else action.get("result"),
+            json.dumps(action.get("verification")) if isinstance(action.get("verification"), (dict, list)) else action.get("verification"),
+            json.dumps(action.get("metadata")) if isinstance(action.get("metadata"), (dict, list)) else action.get("metadata"),
+        ))
+        await db.commit()
+        return True
+    except Exception as e:
+        log.error("save_prediction_action: %s", e)
+        return False
+
+
+async def load_prediction_action(execution_id: str) -> dict | None:
+    db = await get_db()
+    if not db:
+        return None
+    try:
+        async with db.execute(
+            "SELECT * FROM prediction_actions WHERE execution_id = ?",
+            (execution_id,),
+        ) as cur:
+            row = await cur.fetchone()
+        return dict(row) if row else None
+    except Exception as e:
+        log.error("load_prediction_action: %s", e)
+        return None
+
+
+async def record_recovery_samples_for_device(
+    device_id: str,
+    risk_score: float,
+    observed_at: float | None = None,
+) -> int:
+    db = await get_db()
+    if not db:
+        return 0
+    try:
+        async with db.execute(
+            """
+            SELECT pa.*
+            FROM prediction_actions pa
+            INNER JOIN predictions p
+                ON p.prediction_id = pa.prediction_id
+            WHERE p.device_id = ?
+              AND pa.status IN ('completed', 'failed')
+              AND pa.verified_at IS NULL
+              AND pa.rolled_back_at IS NULL
+            """,
+            (device_id,),
+        ) as cur:
+            actions = [dict(row) for row in await cur.fetchall()]
+
+        timestamp = observed_at or time.time()
+        updated = 0
+        for action in actions:
+            metadata = action.get("metadata")
+            if isinstance(metadata, str):
+                try:
+                    metadata = json.loads(metadata)
+                except json.JSONDecodeError:
+                    metadata = {}
+            metadata = metadata if isinstance(metadata, dict) else {}
+            samples = metadata.get("recovery_samples")
+            samples = samples if isinstance(samples, list) else []
+            samples.append({
+                "risk_score": max(0.0, min(1.0, float(risk_score))),
+                "observed_at": timestamp,
+                "source": "device_telemetry",
+            })
+            metadata["recovery_samples"] = samples[-60:]
+            await db.execute(
+                """
+                UPDATE prediction_actions
+                SET metadata = ?
+                WHERE execution_id = ?
+                """,
+                (json.dumps(metadata), action["execution_id"]),
+            )
+            updated += 1
+        if updated:
+            await db.commit()
+        return updated
+    except (TypeError, ValueError, OSError, json.JSONDecodeError) as e:
+        log.error("record_recovery_samples_for_device: %s", e)
+        return 0
+
+
+async def mark_prediction_resolved(prediction_id: str) -> bool:
+    db = await get_db()
+    if not db:
+        return False
+    try:
+        cursor = await db.execute(
+            """
+            UPDATE predictions
+            SET status = 'resolved'
+            WHERE prediction_id = ? AND status = 'active'
+            """,
+            (prediction_id,),
+        )
+        await db.commit()
+        return cursor.rowcount > 0
+    except Exception as e:
+        log.error("mark_prediction_resolved: %s", e)
+        return False
+
+
 async def load_active_predictions() -> list[dict]:
     db = await get_db()
     if not db:
@@ -1020,6 +1163,63 @@ async def load_incident(
         return None
 
 
+async def update_incident_workflow(
+    incident_id: str,
+    *,
+    status: str | None = None,
+    assignee: str | None = None,
+    note: str | None = None,
+    device_ids: set[str] | None = None,
+) -> dict | None:
+    db = await get_db()
+    if not db:
+        return None
+    try:
+        incident = await load_incident(incident_id, device_ids=device_ids)
+        if not incident:
+            return None
+
+        metadata = incident.get("metadata")
+        if isinstance(metadata, str):
+            try:
+                metadata = json.loads(metadata)
+            except json.JSONDecodeError:
+                metadata = {}
+        metadata = metadata if isinstance(metadata, dict) else {}
+        workflow = metadata.get("workflow")
+        workflow = workflow if isinstance(workflow, dict) else {}
+
+        if status is not None:
+            workflow["status"] = status
+        if assignee is not None:
+            workflow["assignee"] = assignee.strip()
+        if note is not None:
+            notes = workflow.get("notes")
+            notes = notes if isinstance(notes, list) else []
+            notes.append({"text": note.strip(), "created_at": time.time()})
+            workflow["notes"] = notes[-50:]
+
+        metadata["workflow"] = workflow
+        resolved_at = time.time() if status == "resolved" else (
+            None if status in {"open", "investigating"} else incident.get("resolved_at")
+        )
+        next_status = status or incident.get("status") or "open"
+
+        await db.execute(
+            """
+            UPDATE incidents
+            SET status = ?, resolved_at = ?, metadata = ?
+            WHERE incident_id = ?
+            """,
+            (next_status, resolved_at, json.dumps(metadata), incident_id),
+        )
+        await db.commit()
+        return await load_incident(incident_id, device_ids=device_ids)
+    except Exception as e:
+        log.error("update_incident_workflow: %s", e)
+        return None
+
+
 async def load_prediction_accuracy() -> dict:
     db = await get_db()
     if not db:
@@ -1029,6 +1229,40 @@ async def load_prediction_accuracy() -> dict:
             "active_predictions": 0,
         }
     try:
+        expiry_cutoff = time.time()
+        async with db.execute(
+            """
+            SELECT prediction_id, expected_at
+            FROM predictions
+            WHERE status = 'active'
+              AND expected_at IS NOT NULL
+              AND expected_at < ?
+            """,
+            (expiry_cutoff,),
+        ) as cur:
+            expired = await cur.fetchall()
+        for prediction in expired:
+            await db.execute(
+                """
+                UPDATE predictions
+                SET status = 'expired'
+                WHERE prediction_id = ? AND status = 'active'
+                """,
+                (prediction["prediction_id"],),
+            )
+            await db.execute(
+                """
+                INSERT INTO prediction_outcomes (
+                    prediction_id, outcome, false_positive,
+                    false_negative, prevented, validated_at
+                ) VALUES (?, 'unobserved', 0, 1, 0, ?)
+                ON CONFLICT(prediction_id) DO NOTHING
+                """,
+                (prediction["prediction_id"], expiry_cutoff),
+            )
+        if expired:
+            await db.commit()
+
         async with db.execute(
             """
             SELECT
@@ -1039,6 +1273,7 @@ async def load_prediction_accuracy() -> dict:
                     AS incorrect_predictions,
                 COALESCE(SUM(false_positive), 0) AS false_positives,
                 COALESCE(SUM(false_negative), 0) AS false_negatives,
+                COALESCE(SUM(prevented), 0) AS prevented_predictions,
                 AVG(lead_time_seconds) AS average_lead_time_seconds
             FROM prediction_outcomes
             """
@@ -1049,9 +1284,65 @@ async def load_prediction_accuracy() -> dict:
             "FROM predictions WHERE status = 'active'"
         ) as cur:
             active_predictions = int((await cur.fetchone())["active_predictions"])
+        baseline_threshold = 0.8
+        async with db.execute(
+            """
+            SELECT
+                COALESCE(SUM(CASE
+                    WHEN p.risk_score >= ? AND o.outcome IN ('correct', 'prevented')
+                    THEN 1 ELSE 0 END), 0) AS true_positives,
+                COALESCE(SUM(CASE
+                    WHEN p.risk_score >= ? AND o.outcome = 'incorrect'
+                    THEN 1 ELSE 0 END), 0) AS false_positives,
+                COALESCE(SUM(CASE
+                    WHEN p.risk_score < ? AND o.outcome IN ('correct', 'prevented')
+                    THEN 1 ELSE 0 END), 0) AS false_negatives
+            FROM predictions p
+            INNER JOIN prediction_outcomes o
+                ON o.prediction_id = p.prediction_id
+            """,
+            (baseline_threshold, baseline_threshold, baseline_threshold),
+        ) as cur:
+            baseline = dict(await cur.fetchone())
+        async with db.execute(
+            """
+            SELECT p.confidence, o.outcome
+            FROM predictions p
+            INNER JOIN prediction_outcomes o
+                ON o.prediction_id = p.prediction_id
+            WHERE p.confidence IS NOT NULL
+            """
+        ) as cur:
+            calibration_rows = await cur.fetchall()
 
         resolved = int(outcomes["resolved_predictions"] or 0)
         correct = int(outcomes["correct_predictions"] or 0)
+        baseline_tp = int(baseline["true_positives"] or 0)
+        baseline_fp = int(baseline["false_positives"] or 0)
+        baseline_fn = int(baseline["false_negatives"] or 0)
+        calibration_buckets = []
+        for bucket in range(5):
+            rows = [
+                row for row in calibration_rows
+                if bucket / 5 <= float(row["confidence"])
+                and (
+                    float(row["confidence"]) < (bucket + 1) / 5
+                    or bucket == 4
+                )
+            ]
+            if not rows:
+                continue
+            observed = sum(
+                row["outcome"] in {"correct", "prevented"} for row in rows
+            ) / len(rows)
+            predicted = sum(float(row["confidence"]) for row in rows) / len(rows)
+            calibration_buckets.append({
+                "range": f"{bucket * 20}-{(bucket + 1) * 20}%",
+                "samples": len(rows),
+                "predicted_confidence": round(predicted, 4),
+                "observed_success_rate": round(observed, 4),
+                "calibration_error": round(abs(predicted - observed), 4),
+            })
         return {
             "available": True,
             "resolved_predictions": resolved,
@@ -1060,12 +1351,46 @@ async def load_prediction_accuracy() -> dict:
             "incorrect_predictions": int(outcomes["incorrect_predictions"] or 0),
             "false_positives": int(outcomes["false_positives"] or 0),
             "false_negatives": int(outcomes["false_negatives"] or 0),
+            "prevented_predictions": int(outcomes["prevented_predictions"] or 0),
+            "prevention_rate": (
+                round(int(outcomes["prevented_predictions"] or 0) / resolved, 4)
+                if resolved
+                else None
+            ),
+            "false_positive_rate": (
+                round(int(outcomes["false_positives"] or 0) / resolved, 4)
+                if resolved
+                else None
+            ),
+            "false_negative_rate": (
+                round(int(outcomes["false_negatives"] or 0) / resolved, 4)
+                if resolved
+                else None
+            ),
             "accuracy": round(correct / resolved, 4) if resolved else None,
             "average_lead_time_seconds": (
                 round(float(outcomes["average_lead_time_seconds"]), 1)
                 if outcomes["average_lead_time_seconds"] is not None
                 else None
             ),
+            "baseline": {
+                "name": "static_risk_threshold",
+                "threshold": baseline_threshold,
+                "true_positives": baseline_tp,
+                "false_positives": baseline_fp,
+                "false_negatives": baseline_fn,
+                "precision": (
+                    round(baseline_tp / (baseline_tp + baseline_fp), 4)
+                    if baseline_tp + baseline_fp
+                    else None
+                ),
+                "recall": (
+                    round(baseline_tp / (baseline_tp + baseline_fn), 4)
+                    if baseline_tp + baseline_fn
+                    else None
+                ),
+            },
+            "calibration": calibration_buckets,
         }
     except Exception as e:
         log.error("load_prediction_accuracy: %s", e)
