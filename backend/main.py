@@ -1521,11 +1521,22 @@ _ADMIN_USER = _read_secret("CVIS_ADMIN_USER")
 _ADMIN_PASS = _read_secret("CVIS_ADMIN_PASS")
 LOGIN_FAILURE_LIMIT = 5
 LOGIN_FAILURE_WINDOW_S = 60
+DEMO_LOGIN_LIMIT = 20
+DEMO_LOGIN_WINDOW_S = 60
 _USERS = (
     {_ADMIN_USER: _ADMIN_PASS}
     if _ADMIN_USER and _ADMIN_PASS
     else {}
 )
+
+
+def _demo_access_enabled() -> bool:
+    return os.environ.get("CVIS_DEMO_ACCESS", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
 
 
 async def _enforce_auth_rate_limit(
@@ -1754,6 +1765,30 @@ async def login(req: LoginRequest, request: Request):
         )
     return {"access_token": pair.access_token, "refresh_token": pair.refresh_token,
             "token_type": "bearer", "expires_in": pair.expires_in}
+
+
+@app.get("/auth/options", tags=["Auth"])
+async def auth_options():
+    return {"demo_access_enabled": _demo_access_enabled()}
+
+
+@app.post("/auth/demo", tags=["Auth"])
+async def start_demo_session(request: Request):
+    if not _demo_access_enabled():
+        raise HTTPException(404, "Demo access is not enabled")
+    await _enforce_auth_rate_limit(
+        request,
+        "demo-entry",
+        limit=DEMO_LOGIN_LIMIT,
+        window_seconds=DEMO_LOGIN_WINDOW_S,
+    )
+    pair = issue_token_pair("demo-viewer", scope="read", demo=True)
+    return {
+        "access_token": pair.access_token,
+        "refresh_token": pair.refresh_token,
+        "token_type": "bearer",
+        "expires_in": pair.expires_in,
+    }
 
 
 @app.get("/auth/me", tags=["Auth"])

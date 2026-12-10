@@ -1,7 +1,9 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import axios from "axios";
 import {
   login,
+  loginAsDemo,
+  fetchAuthOptions,
   registerPersonalAccount,
   requestPasswordReset,
   resendVerification,
@@ -24,6 +26,22 @@ function Login({ onSuccess, resetToken, onResetComplete }: LoginProps) {
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [loading, setLoading] = useState(false);
+  const [demoAccessEnabled, setDemoAccessEnabled] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    fetchAuthOptions()
+      .then(({ demo_access_enabled }) => {
+        if (active) setDemoAccessEnabled(demo_access_enabled);
+      })
+      .catch((caught: unknown) => {
+        console.error("Could not load demo access options:", caught);
+        if (active) setNotice("Guest demo access is unavailable. You can still sign in.");
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -97,6 +115,27 @@ function Login({ onSuccess, resetToken, onResetComplete }: LoginProps) {
         typeof responseMessage === "string"
           ? responseMessage
           : "Could not request a verification email. Try again later.",
+      );
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function handleDemoLogin() {
+    setError("");
+    setNotice("");
+    setLoading(true);
+    try {
+      await loginAsDemo();
+      onSuccess();
+    } catch (caught) {
+      const responseMessage = axios.isAxiosError(caught)
+        ? caught.response?.data?.detail
+        : null;
+      setError(
+        typeof responseMessage === "string"
+          ? responseMessage
+          : "Guest demo access could not be started. Try again later.",
       );
     } finally {
       setLoading(false);
@@ -282,6 +321,21 @@ function Login({ onSuccess, resetToken, onResetComplete }: LoginProps) {
         <div style={{ display: "grid", gap: 8, marginTop: 14 }}>
           {mode === "login" && (
             <>
+              {demoAccessEnabled && (
+                <>
+                  <button
+                    type="button"
+                    disabled={loading}
+                    onClick={() => void handleDemoLogin()}
+                  >
+                    {loading ? "STARTING DEMO..." : "CONTINUE AS GUEST"}
+                  </button>
+                  <p style={{ color: "#8fa5b5", fontSize: 12, margin: "0 0 8px" }}>
+                    Read-only demo of this server&apos;s telemetry. To monitor your
+                    own computer, run the host collector or desktop app on that computer.
+                  </p>
+                </>
+              )}
               <button
                 type="button"
                 disabled={loading}

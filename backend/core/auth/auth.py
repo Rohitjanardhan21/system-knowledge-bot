@@ -22,7 +22,7 @@ import logging
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
-from fastapi import Header as _Header, HTTPException, Security, status
+from fastapi import Header as _Header, HTTPException, Request, Security, status
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials, APIKeyHeader
 
 log = logging.getLogger("cvis.auth")
@@ -162,6 +162,7 @@ def _issue_access_token(
     subject: str,
     scope: str,
     workspace_id: str | None = None,
+    demo: bool = False,
 ) -> str:
     if not JWT_OK:
         raise HTTPException(501, "JWT not available — use API key")
@@ -176,6 +177,8 @@ def _issue_access_token(
     }
     if workspace_id:
         payload["workspace_id"] = workspace_id
+    if demo:
+        payload["demo"] = True
     return _jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
 
 
@@ -183,6 +186,7 @@ def _issue_refresh_token(
     subject: str,
     scope: str,
     workspace_id: str | None = None,
+    demo: bool = False,
 ) -> str:
     if not JWT_OK:
         raise HTTPException(501, "JWT not available")
@@ -197,6 +201,8 @@ def _issue_refresh_token(
     }
     if workspace_id:
         payload["workspace_id"] = workspace_id
+    if demo:
+        payload["demo"] = True
     return _jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
 
 
@@ -204,10 +210,11 @@ def issue_token_pair(
     subject: str,
     scope: str = "read",
     workspace_id: str | None = None,
+    demo: bool = False,
 ) -> TokenPair:
     return TokenPair(
-        access=_issue_access_token(subject, scope, workspace_id),
-        refresh=_issue_refresh_token(subject, scope, workspace_id),
+        access=_issue_access_token(subject, scope, workspace_id, demo),
+        refresh=_issue_refresh_token(subject, scope, workspace_id, demo),
         expires_in=ACCESS_TTL_S,
     )
 
@@ -318,6 +325,7 @@ def require_scope(needed: str = "read"):
     """
 
     async def _check(
+        request: Request,
         bearer: Optional[HTTPAuthorizationCredentials] = Security(bearer_scheme),
         api_key: Optional[str] = Security(api_key_header),
     ) -> dict:
@@ -337,6 +345,15 @@ def require_scope(needed: str = "read"):
             )
 
         scope = principal.get("scope", "read")
+        if principal.get("demo") is True and request.method not in {
+            "GET",
+            "HEAD",
+            "OPTIONS",
+        }:
+            raise HTTPException(
+                status.HTTP_403_FORBIDDEN,
+                "Demo sessions are read-only",
+            )
         if not _scope_gte(scope, needed):
             raise HTTPException(
                 status.HTTP_403_FORBIDDEN,
@@ -521,7 +538,12 @@ async def refresh_access_token(refresh_token: str) -> TokenPair:
             status.HTTP_401_UNAUTHORIZED,
             "Refresh token has an invalid workspace",
         )
-    return issue_token_pair(subject, payload.get("scope", "read"), workspace_id)
+    return issue_token_pair(
+        subject,
+        payload.get("scope", "read"),
+        workspace_id,
+        demo=payload.get("demo") is True,
+    )
 
 
 # ─────────────────────────────────────────────────────────

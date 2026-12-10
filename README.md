@@ -71,6 +71,20 @@ Vite serves the development UI on port 5173; the API is served by the backend
 on port 8020. Use only a throwaway password for this local development command.
 For a production-like local install, use the Docker quickstart.
 
+### Browser demo access and host telemetry
+
+Browser access is authenticated by default. To expose a **Continue as guest**
+option for a demo, set `CVIS_DEMO_ACCESS=true` in the backend environment and
+restart the backend. Guest sessions are read-only; the server enforces this
+restriction, and demo entry is rate-limited. Enable it only when the telemetry
+and data exposed by that backend are safe to show publicly.
+
+A browser cannot read CPU, memory, disk, or process details from the visitor's
+computer. The dashboard displays telemetry collected by the backend (often its
+container/server). To monitor a visitor's own computer, they must install and
+run a local desktop app or host collector that sends telemetry to the backend.
+The guest demo describes which machine its telemetry represents.
+
 ## Windows desktop build
 
 Build with Python 3.12 (the version targeted by CI) by running `build_app.bat`
