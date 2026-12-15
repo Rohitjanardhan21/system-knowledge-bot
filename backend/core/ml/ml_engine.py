@@ -6,6 +6,7 @@ Fallback: numpy implementations when PyTorch absent
 sklearn Isolation Forest (100 estimators)
 """
 import logging
+import time
 import numpy as np
 from collections import deque
 from dataclasses import dataclass, field, asdict
@@ -275,6 +276,9 @@ class MLEngine:
         self.feature_buf: deque = deque(maxlen=REPLAY_SIZE)   # clean training samples
         self.seq_buf:     deque = deque(maxlen=REPLAY_SIZE)   # (seq, target) pairs
         self.metrics = TrainingMetrics()
+        self.model_version = "global-v1"
+        self.model_trained_at = None
+        self.training_window_samples = 0
 
         # EMA smoothing
         self._lstm_ema = 0.0
@@ -387,6 +391,9 @@ class MLEngine:
         self._if_fitted = True
         self.metrics.model_fitted = True
         self.metrics.steps_if = len(self.feature_buf)
+        self.model_version = f"global-v{self._tick}"
+        self.model_trained_at = time.time()
+        self.training_window_samples = len(self.feature_buf)
 
     # ── score (inference) ─────────────────────────────────
     @_synchronized

@@ -1,7 +1,11 @@
-import { useEffect, useRef, useState } from "react";
-import Dashboard from "./pages/Dashboard";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import Login from "./pages/Login";
-import { isAuthenticated, logout, verifyEmail } from "./services/auth";
+import DemoDashboard from "./pages/DemoDashboard";
+import PersonalDashboard from "./pages/PersonalDashboard";
+import { fetchAuthenticatedAccount, type AuthenticatedAccount } from "./services/api";
+import { isAuthenticated, loginAsDemo, logout, verifyEmail } from "./services/auth";
+
+const Dashboard = lazy(() => import("./pages/Dashboard"));
 
 function App() {
   const [verificationToken, setVerificationToken] = useState(
@@ -14,11 +18,9 @@ function App() {
     "checking" | "success" | "error" | null
   >(() => verificationToken ? "checking" : null);
   const verificationStarted = useRef(false);
-  const [access, setAccess] = useState<"checking" | "desktop" | "authenticated" | "login">(
-    () => isAuthenticated()
-      ? "authenticated"
-      : window.pywebview?.api?.get_api_key ? "desktop" : "checking",
-  );
+  const [access, setAccess] = useState<
+    "checking" | "desktop" | "authenticated" | "workspace" | "demo" | "login"
+  >(() => window.pywebview?.api?.get_api_key ? "desktop" : "checking");
 
   useEffect(() => {
     if (!verificationToken || verificationStarted.current) return;
@@ -34,6 +36,28 @@ function App() {
       return;
     }
 
+    let active = true;
+    if (isAuthenticated()) {
+      fetchAuthenticatedAccount()
+        .then((account: AuthenticatedAccount) => {
+          if (!active) return;
+          setAccess(
+            account.demo
+              ? "demo"
+              : account.workspace_id
+                ? "workspace"
+                : "authenticated",
+          );
+        })
+        .catch((error: unknown) => {
+          console.error("Could not validate the current account:", error);
+          if (active) setAccess("login");
+        });
+      return () => {
+        active = false;
+      };
+    }
+
     const resolveAccess = () => {
       setAccess(window.pywebview?.api?.get_api_key ? "desktop" : "login");
     };
@@ -42,10 +66,32 @@ function App() {
     const timeout = window.setTimeout(resolveAccess, 250);
 
     return () => {
+      active = false;
       window.removeEventListener("pywebviewready", resolveAccess);
       window.clearTimeout(timeout);
     };
   }, [access]);
+
+  const handleLoginSuccess = (mode: "user" | "demo") => {
+    setAccess(mode === "demo" ? "demo" : "checking");
+  };
+
+  const handleLogout = () => {
+    void logout()
+      .catch((error) => {
+        console.error("[CVIS] Server-side logout could not be confirmed:", error);
+      })
+      .finally(() => setAccess("login"));
+  };
+
+  const handleViewDemo = async () => {
+    try {
+      await loginAsDemo();
+      setAccess("demo");
+    } catch (error) {
+      console.error("Could not switch to the demo session:", error);
+    }
+  };
 
   if (verificationState) {
     const verified = verificationState === "success";
@@ -83,7 +129,7 @@ function App() {
           window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}`);
           setPasswordResetToken(null);
         }}
-        onSuccess={() => setAccess("authenticated")}
+        onSuccess={handleLoginSuccess}
       />
     );
   }
@@ -93,21 +139,29 @@ function App() {
   }
 
   if (access === "login") {
-    return <Login onSuccess={() => setAccess("authenticated")} />;
+    return <Login onSuccess={handleLoginSuccess} />;
+  }
+
+  if (access === "demo") {
+    return <DemoDashboard onSignIn={handleLogout} />;
+  }
+
+  if (access === "workspace") {
+    return (
+      <PersonalDashboard
+        onLogout={handleLogout}
+        onViewDemo={handleViewDemo}
+      />
+    );
   }
 
   return (
-    <Dashboard
-      onLogout={access === "authenticated"
-        ? () => {
-            void logout()
-              .catch((error) => {
-                console.error("[CVIS] Server-side logout could not be confirmed:", error);
-              })
-              .finally(() => setAccess("login"));
-          }
-        : undefined}
-    />
+    <Suspense fallback={<div role="status" aria-live="polite">Loading dashboard…</div>}>
+      <Dashboard
+        onLogout={access === "authenticated" ? handleLogout : undefined}
+        onViewDemo={handleViewDemo}
+      />
+    </Suspense>
   );
 }
 

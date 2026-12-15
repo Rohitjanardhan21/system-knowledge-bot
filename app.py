@@ -28,7 +28,16 @@ if ROOT not in sys.path:
 def check_dependencies():
     """Check all required packages are installed."""
     missing = []
-    required = ["fastapi", "uvicorn", "psutil", "numpy", "sklearn", "torch", "pydantic"]
+    required = [
+        "fastapi",
+        "uvicorn",
+        "psutil",
+        "numpy",
+        "sklearn",
+        "torch",
+        "pydantic",
+        "asyncpg",
+    ]
     for pkg in required:
         try:
             __import__(pkg.replace("-", "_"))
@@ -183,7 +192,7 @@ def main():
     # Check dependencies
     missing = check_dependencies()
     if missing:
-        print(f"\n❌ Missing packages: {', '.join(missing)}")
+        print(f"\n[!] Missing packages: {', '.join(missing)}")
         print(f"   Run: pip install {' '.join(missing)}")
         if args.check:
             sys.exit(1)
@@ -192,10 +201,10 @@ def main():
             sys.exit(1)
         print("\nInstalling missing packages...")
         subprocess.check_call([sys.executable, "-m", "pip", "install"] + missing)
-        print("✅ Dependencies installed\n")
+        print("[OK] Dependencies installed\n")
 
     if args.check:
-        print("✅ All dependencies satisfied")
+        print("[OK] All dependencies satisfied")
         sys.exit(0)
 
     # Setup environment

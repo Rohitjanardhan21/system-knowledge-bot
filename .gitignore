@@ -174,3 +174,9 @@ dist-diagnostics/
 # Frontend browser-test artifacts
 system-ui/test-results/
 system-ui/playwright-report/
+
+# Root-level browser and test artifacts
+test-results/
+playwright-report/
+/test-results/
+/playwright-report/

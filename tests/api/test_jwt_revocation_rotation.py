@@ -121,6 +121,21 @@ def test_refresh_token_can_be_consumed_only_once(monkeypatch):
     assert exc.value.status_code == 401
 
 
+def test_refresh_rotation_preserves_demo_restriction(monkeypatch):
+    redis = RedisStub()
+    monkeypatch.setattr(auth, "get_redis", _async_return(redis))
+    pair = auth.issue_token_pair("demo-viewer", "read", demo=True)
+
+    rotated = asyncio.run(auth.refresh_access_token(pair.refresh_token))
+    claims = auth._jwt.decode(
+        rotated.access_token,
+        auth.JWT_SECRET,
+        algorithms=[auth.JWT_ALGORITHM],
+    )
+
+    assert claims["demo"] is True
+
+
 def test_logout_revokes_access_and_refresh_tokens(monkeypatch):
     redis = RedisStub()
     monkeypatch.setattr(auth, "get_redis", _async_return(redis))

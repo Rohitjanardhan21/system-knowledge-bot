@@ -14,6 +14,7 @@ if BASE_DIR not in sys.path:
 
 import asyncio
 import hashlib
+import secrets
 import json as _json
 import sqlite3
 import asyncpg
@@ -21,6 +22,7 @@ import threading
 import time
 import os
 import platform
+from concurrent.futures import CancelledError, Future as ConcurrentFuture, TimeoutError
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal, Optional, cast
@@ -59,6 +61,7 @@ from backend.core.storage.db import (
     save_alert, save_event, load_alerts, load_events, maybe_save_snapshot,
     load_snapshots, load_snapshot_rollups, db_info, close_db,
     snapshot_retention_days, save_incident, load_incidents, load_incident,
+    update_incident_workflow,
     load_prediction_accuracy,
     acknowledge_alert, snooze_alert, unsnooze_alert,
     save_process_suppression, remove_process_suppression,
@@ -74,6 +77,10 @@ from backend.core.diagnostics.log_analyzer import (
 import logging
 setup_logging()
 log = logging.getLogger("cvis.main")
+
+from backend.core.configuration import require_valid_runtime_configuration
+
+require_valid_runtime_configuration()
 
 try:
     from backend.core.cognitive.failure_dna       import get_dna_engine
@@ -120,6 +127,7 @@ _last_collector_error = ""
 _collector_iterations = 0
 _collector_gap_count = 0
 _COLLECTOR_WARMUP_S = 30.0
+_collector_persistence_futures: set[ConcurrentFuture] = set()
 _process_trend_history: deque = deque(maxlen=3600)
 _memory_usage_history: deque = deque(maxlen=3600)
 _network_io_state = {
@@ -168,6 +176,8 @@ def _stored_incident_response(row: dict) -> dict:
         except _json.JSONDecodeError:
             metadata = {}
     metadata = metadata if isinstance(metadata, dict) else {}
+    workflow = metadata.get("workflow")
+    workflow = workflow if isinstance(workflow, dict) else {}
     occurred_at = row.get("occurred_at") or row.get("detected_at")
     return {
         "incident_id": row.get("incident_id"),
@@ -186,7 +196,9 @@ def _stored_incident_response(row: dict) -> dict:
         "timeline": [],
         "plain_timeline": row.get("evidence"),
         "likely_contributors": metadata.get("likely_contributors", []),
-        "status": row.get("status"),
+        "status": workflow.get("status") or row.get("status"),
+        "assignee": workflow.get("assignee") or "",
+        "notes": workflow.get("notes") if isinstance(workflow.get("notes"), list) else [],
         "severity": row.get("severity"),
         "device_id": row.get("device_id"),
     }
@@ -886,6 +898,36 @@ async def _push_and_persist(metrics: dict, scores):
         log.exception("Event pipeline failed: %s", exc)
 
 
+def _schedule_collector_persistence(metrics: dict, scores) -> None:
+    loop = _event_loop
+    if loop is None or loop.is_closed():
+        return
+    if not loop.is_running():
+        return
+
+    persist_coro = _push_and_persist(dict(metrics), scores)
+    try:
+        future = asyncio.run_coroutine_threadsafe(persist_coro, loop)
+    except RuntimeError:
+        persist_coro.close()
+        return
+
+    _collector_persistence_futures.add(future)
+
+    def _complete(finished: ConcurrentFuture) -> None:
+        _collector_persistence_futures.discard(finished)
+        try:
+            finished.result()
+        except asyncio.CancelledError:
+            return
+        except CancelledError:
+            return
+        except Exception as exc:
+            log.exception("Collector persistence task failed: %s", exc)
+
+    future.add_done_callback(_complete)
+
+
 def _record_process_crash(event: dict) -> None:
     if not COGNITIVE_OK:
         return
@@ -987,15 +1029,8 @@ def _collect():
                 _last_collector_error = ""
                 _collector_iterations += 1
 
-            # Guard against closed loop (Windows shutdown race)
-            if _event_loop and not _event_loop.is_closed():
-                try:
-                    merged = dict(_last_metrics)
-                    asyncio.run_coroutine_threadsafe(
-                        _push_and_persist(merged, scores), _event_loop
-                    )
-                except RuntimeError:
-                    pass
+            # The event loop may close between the liveness check and scheduling.
+            _schedule_collector_persistence(_last_metrics, scores)
 
             if COGNITIVE_OK:
                 try:
@@ -1307,6 +1342,16 @@ async def lifespan(app: FastAPI):
         await asyncio.to_thread(_collector_thread.join, 5.0)
         if _collector_thread.is_alive():
             log.warning("Collector thread did not stop within shutdown timeout")
+    persistence_futures = tuple(_collector_persistence_futures)
+    for future in persistence_futures:
+        try:
+            await asyncio.to_thread(future.result, 2.0)
+        except (CancelledError, TimeoutError):
+            pass
+        except Exception as exc:
+            log.exception("Collector persistence task failed during shutdown: %s", exc)
+        finally:
+            _collector_persistence_futures.discard(future)
     try:
         await close_redis_store()
     finally:
@@ -1407,11 +1452,17 @@ app.include_router(
 )
 
 _ALLOWED_ORIGIN = os.environ.get("ALLOWED_ORIGIN", "")
-_origins = (
-    [o.strip() for o in _ALLOWED_ORIGIN.split(",")]
-    if _ALLOWED_ORIGIN != "*"
-    else ["*"]
-)
+if _ALLOWED_ORIGIN == "*":
+    _origins = ["*"]
+elif _ALLOWED_ORIGIN.strip():
+    _origins = [o.strip() for o in _ALLOWED_ORIGIN.split(",") if o.strip()]
+elif os.environ.get("ENV", "").strip().lower() in {"dev", "development"}:
+    _origins = [
+        "http://127.0.0.1:5173",
+        "http://localhost:5173",
+    ]
+else:
+    _origins = []
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_origins,
@@ -1510,11 +1561,22 @@ _ADMIN_USER = _read_secret("CVIS_ADMIN_USER")
 _ADMIN_PASS = _read_secret("CVIS_ADMIN_PASS")
 LOGIN_FAILURE_LIMIT = 5
 LOGIN_FAILURE_WINDOW_S = 60
+DEMO_LOGIN_LIMIT = 20
+DEMO_LOGIN_WINDOW_S = 60
 _USERS = (
     {_ADMIN_USER: _ADMIN_PASS}
     if _ADMIN_USER and _ADMIN_PASS
     else {}
 )
+
+
+def _demo_access_enabled() -> bool:
+    return os.environ.get("CVIS_DEMO_ACCESS", "true").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
 
 
 async def _enforce_auth_rate_limit(
@@ -1745,13 +1807,72 @@ async def login(req: LoginRequest, request: Request):
             "token_type": "bearer", "expires_in": pair.expires_in}
 
 
+@app.get("/auth/options", tags=["Auth"])
+async def auth_options():
+    return {"demo_access_enabled": _demo_access_enabled()}
+
+
+@app.post("/auth/demo", tags=["Auth"])
+async def start_demo_session(request: Request):
+    if not _demo_access_enabled():
+        raise HTTPException(404, "Demo access is not enabled")
+    await _enforce_auth_rate_limit(
+        request,
+        "demo-entry",
+        limit=DEMO_LOGIN_LIMIT,
+        window_seconds=DEMO_LOGIN_WINDOW_S,
+    )
+    pair = issue_token_pair("demo-viewer", scope="read", demo=True)
+    return {
+        "access_token": pair.access_token,
+        "refresh_token": pair.refresh_token,
+        "token_type": "bearer",
+        "expires_in": pair.expires_in,
+    }
+
+
 @app.get("/auth/me", tags=["Auth"])
 async def current_account(principal: dict = Depends(require_scope("read"))):
     return {
         "subject": principal.get("sub") or principal.get("name"),
         "scope": principal.get("scope", "read"),
         "workspace_id": principal.get("workspace_id"),
+        "demo": principal.get("demo") is True,
         "auth_source": principal.get("_source"),
+    }
+
+
+@app.get(
+    "/demo/overview",
+    tags=["Demo"],
+    dependencies=[Depends(require_scope("read"))],
+)
+async def demo_overview():
+    return {
+        "source": "synthetic_demo",
+        "label": "DEMO DATA — NOT LIVE TELEMETRY",
+        "device_name": "CVIS Demo Workstation",
+        "status": "online",
+        "metrics": {
+            "cpu_percent": 42.1,
+            "memory": 67.4,
+            "disk_percent": 58.2,
+            "network_sent_bytes_per_sec": 18432.0,
+            "network_recv_bytes_per_sec": 49152.0,
+        },
+        "history": [
+            {"time": "10:00", "cpu": 38, "memory": 64},
+            {"time": "10:05", "cpu": 44, "memory": 65},
+            {"time": "10:10", "cpu": 41, "memory": 66},
+            {"time": "10:15", "cpu": 52, "memory": 67},
+            {"time": "10:20", "cpu": 42, "memory": 67},
+        ],
+        "alerts": [
+            {
+                "severity": "info",
+                "message": "Demo alert: CPU usage briefly exceeded the example threshold.",
+            },
+        ],
     }
 
 
@@ -1789,13 +1910,31 @@ async def delete_key(
 async def os_status(
     principal: dict = Depends(require_scope("read")),
 ):
+    if principal.get("workspace_id"):
+        raise HTTPException(
+            403,
+            "Personal accounts can only access telemetry from their own devices",
+        )
     cached = await get_cached_metrics()
     status = _collection_status()
+    model_quality = get_remote_inference().quality(
+        principal.get("workspace_id", "global")
+    )
+    model_versions = get_registry().list_versions("ensemble")
+    model_quality.update({
+        "rollback_available": len(model_versions) >= 2,
+        "rollback_policy": (
+            "manual_review_required"
+            if len(model_versions) >= 2
+            else "no_previous_version"
+        ),
+    })
     payload = dict(cached or _last_metrics)
     payload.update({
         "ps_available": PS_OK,
         "system_identity": _system_identity(),
         "collection": status,
+        "model_quality": model_quality,
         "memory_pressure_forecast": _memory_pressure_forecast(time.time()),
         "data_quality": {
             "status": status["state"],
@@ -1941,11 +2080,20 @@ async def activate_version(
     principal: dict = Depends(require_scope("admin")),
 ):
     _require_operator(principal)
+    gate = get_registry().evaluate_activation(model_name, version_id)
+    if not gate["eligible"]:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "message": "Model failed activation quality gate",
+                "evaluation": gate,
+            },
+        )
     state = get_registry().activate(model_name, version_id)
     if not state:
         raise HTTPException(404, "Version not found")
     get_engine().load_state_dict(state)
-    return {"activated": version_id}
+    return {"activated": version_id, "evaluation": gate}
 
 @app.post("/models/rollback/{model_name}", tags=["Versioning"], dependencies=[Depends(require_scope("admin"))])
 async def rollback(
@@ -2565,6 +2713,16 @@ async def cognitive_prediction_accuracy(
     return await load_prediction_accuracy()
 
 
+def _calibration_error_from_snapshot(snapshot: dict) -> float | None:
+    calibration = snapshot.get("calibration", [])
+    errors = [
+        float(bucket.get("calibration_error", 0.0))
+        for bucket in calibration
+        if isinstance(bucket, dict)
+    ]
+    return max(errors) if errors else None
+
+
 @app.get(
     "/cognitive/debug/matcher",
     tags=["Cognitive"],
@@ -2734,6 +2892,7 @@ async def acknowledge_prediction(
 async def resolve_prediction(
     pred_id: str,
     was_correct: bool,
+    prevented: bool = False,
     principal: dict = Depends(require_scope("write")),
 ):
     _require_operator(principal)
@@ -2808,16 +2967,23 @@ async def resolve_prediction(
 
         await save_prediction_outcome({
             "prediction_id": pred_id,
-            "outcome": "correct" if was_correct else "incorrect",
+            "outcome": "prevented" if prevented else ("correct" if was_correct else "incorrect"),
             "lead_time_seconds": row.get("lead_time_seconds"),
-            "false_positive": not was_correct,
+            "false_positive": not was_correct and not prevented,
             "false_negative": False,
-            "prevented": False,
+            "prevented": prevented,
         })
+        from backend.decision_engine_v2 import set_confidence_calibration_error
+
+        accuracy_snapshot = await load_prediction_accuracy()
+        set_confidence_calibration_error(
+            _calibration_error_from_snapshot(accuracy_snapshot)
+        )
 
         return {
             "resolved": pred_id,
             "was_correct": was_correct,
+            "prevented": prevented,
             "found": True,
             "persisted_only": True,
         }
@@ -2856,16 +3022,23 @@ async def resolve_prediction(
 
     await save_prediction_outcome({
         "prediction_id": pred_id,
-        "outcome": "correct" if was_correct else "incorrect",
+        "outcome": "prevented" if prevented else ("correct" if was_correct else "incorrect"),
         "lead_time_seconds": getattr(pred, "minutes_remaining", 0) * 60,
-        "false_positive": not was_correct,
+        "false_positive": not was_correct and not prevented,
         "false_negative": False,
-        "prevented": False,
+        "prevented": prevented,
     })
+    from backend.decision_engine_v2 import set_confidence_calibration_error
+
+    accuracy_snapshot = await load_prediction_accuracy()
+    set_confidence_calibration_error(
+        _calibration_error_from_snapshot(accuracy_snapshot)
+    )
 
     return {
         "resolved": pred_id,
         "was_correct": was_correct,
+        "prevented": prevented,
         "found": True,
     }
 
@@ -3107,6 +3280,52 @@ async def replay_incident(
         },
     }
 
+
+class IncidentWorkflowUpdate(BaseModel):
+    status: str | None = None
+    assignee: str | None = None
+    note: str | None = None
+
+
+@app.patch(
+    "/cognitive/incidents/{incident_id}/workflow",
+    tags=["Cognitive"],
+    dependencies=[Depends(require_scope("write"))],
+)
+async def update_incident_workflow_route(
+    incident_id: str,
+    payload: IncidentWorkflowUpdate,
+    principal: dict = Depends(require_scope("write")),
+):
+    if payload.status is None and payload.assignee is None and payload.note is None:
+        raise HTTPException(422, "At least one workflow field is required")
+    if payload.status is not None and payload.status not in {"open", "investigating", "resolved"}:
+        raise HTTPException(422, "Unsupported incident status")
+    if payload.assignee is not None and len(payload.assignee.strip()) > 160:
+        raise HTTPException(422, "Assignee is too long")
+    if payload.note is not None and not payload.note.strip():
+        raise HTTPException(422, "Note cannot be empty")
+    if payload.note is not None and len(payload.note) > 2000:
+        raise HTTPException(422, "Note is too long")
+
+    device_ids = _workspace_device_ids(principal)
+    if device_ids is None:
+        raise HTTPException(
+            409,
+            "Incident workflow updates are available for persisted workspace incidents",
+        )
+
+    updated = await update_incident_workflow(
+        incident_id,
+        status=payload.status,
+        assignee=payload.assignee,
+        note=payload.note,
+        device_ids=device_ids,
+    )
+    if not updated:
+        raise HTTPException(404, "Incident not found")
+    return _stored_incident_response(updated)
+
 @app.get(
     "/cognitive/postmortem/{event_id}",
     tags=["Cognitive"],
@@ -3189,57 +3408,42 @@ class DeviceRegistrationPayload(BaseModel):
     workspace_id: str | None = None
 
 
-@app.post("/devices/register", tags=["Devices"])
-async def register_device(
+class PairDeviceRequest(BaseModel):
+    pairing_code: str = Field(..., min_length=16, max_length=128)
+    device: DeviceRegistrationPayload
+
+
+async def _register_device_for_workspace(
     payload: DeviceRegistrationPayload,
-    principal: dict = Depends(require_scope("admin")),
-):
+    workspace_id: str | None,
+) -> dict:
     device_id = payload.device_id.strip()
 
     if not device_id:
         raise HTTPException(400, "device_id is required")
-
     if len(device_id) > 128:
         raise HTTPException(400, "device_id is too long")
-
     if not payload.device_name.strip():
         raise HTTPException(400, "device_name is required")
-
     if not payload.os.strip():
         raise HTTPException(400, "os is required")
 
-    workspace_id = payload.workspace_id.strip() if payload.workspace_id else None
-    principal_workspace_id = principal.get("workspace_id")
-    if principal_workspace_id:
-        if workspace_id and workspace_id != principal_workspace_id:
-            raise HTTPException(403, "Device is not assigned to this workspace")
-        workspace_id = principal_workspace_id
-
     redis = await get_redis()
-
     if redis is None:
-        raise HTTPException(
-            503,
-            "Device registration persistence unavailable",
-        )
+        raise HTTPException(503, "Device registration persistence unavailable")
 
     registry_key = f"device:registry:{device_id}"
-
     try:
         if await redis.exists(registry_key):
             raise HTTPException(409, "Device is already registered")
     except HTTPException:
         raise
     except Exception as exc:
-        log.exception(
-            "Failed to check registration for device %s: %s",
-            device_id,
-            exc,
-        )
+        log.exception("Failed to check registration for device %s", device_id)
         raise HTTPException(
             503,
             "Device registration persistence unavailable",
-        )
+        ) from exc
 
     registration = {
         "device_id": device_id,
@@ -3255,33 +3459,25 @@ async def register_device(
 
     try:
         await redis.hset(
-                registry_key,
-                mapping={
-                    "device_id": registration["device_id"],
-                    "device_name": registration["device_name"],
-                    "os": registration["os"],
-                    "os_version": registration["os_version"],
-                    "hostname": registration["hostname"],
-                    "capabilities": _json.dumps(registration["capabilities"]),
-                    "workspace_id": registration["workspace_id"] or "",
-                    "registered_at": str(registration["registered_at"]),
-                    "status": registration["status"],
-                },
+            registry_key,
+            mapping={
+                "device_id": registration["device_id"],
+                "device_name": registration["device_name"],
+                "os": registration["os"],
+                "os_version": registration["os_version"],
+                "hostname": registration["hostname"],
+                "capabilities": _json.dumps(registration["capabilities"]),
+                "workspace_id": registration["workspace_id"] or "",
+                "registered_at": str(registration["registered_at"]),
+                "status": registration["status"],
+            },
         )
     except Exception as exc:
-        log.exception(
-            "Failed to persist registration for device %s: %s",
-            device_id,
-            exc,
-        )
+        log.exception("Failed to persist registration for device %s", device_id)
         raise HTTPException(
             503,
             "Device registration persistence unavailable",
-        )
-
-    # Device identity is supplied by the agent and becomes the binding
-    # identity for its telemetry credential.
-    from backend.core.auth.auth import create_api_key
+        ) from exc
 
     try:
         api_key = await create_api_key(
@@ -3290,18 +3486,11 @@ async def register_device(
             device_id=device_id,
         )
     except Exception as exc:
-        # Do not leave a registry entry behind if credential issuance fails.
         try:
             await redis.delete(registry_key)
         except Exception:
-            log.exception(
-                "Failed to roll back registration for device %s",
-                device_id,
-            )
-        raise HTTPException(
-            503,
-            "Device credential issuance failed",
-        ) from exc
+            log.exception("Failed to roll back registration for device %s", device_id)
+        raise HTTPException(503, "Device credential issuance failed") from exc
 
     _devices[device_id] = {
         **registration,
@@ -3309,7 +3498,6 @@ async def register_device(
         "metrics": {},
         "processes": [],
     }
-
     return {
         "registered": True,
         "device_id": device_id,
@@ -3318,6 +3506,90 @@ async def register_device(
         "credential_device_id": device_id,
         "workspace_id": workspace_id,
     }
+
+
+@app.post("/devices/pairing-codes", tags=["Devices"])
+async def create_device_pairing_code(
+    request: Request,
+    principal: dict = Depends(require_scope("read")),
+):
+    workspace_id = principal.get("workspace_id")
+    if not workspace_id:
+        raise HTTPException(
+            403,
+            "Host collector pairing is available to registered personal accounts",
+        )
+
+    await _enforce_auth_rate_limit(
+        request,
+        "device-pairing-code",
+        limit=5,
+        window_seconds=60,
+        identity=workspace_id,
+    )
+    redis = await get_redis()
+    if redis is None:
+        raise HTTPException(503, "Device pairing is temporarily unavailable")
+
+    pairing_code = secrets.token_urlsafe(24)
+    pairing_key = "device:pairing:" + hashlib.sha256(
+        pairing_code.encode("utf-8")
+    ).hexdigest()
+    try:
+        stored = await redis.set(pairing_key, workspace_id, ex=300, nx=True)
+    except Exception as exc:
+        log.exception("Device pairing code could not be stored")
+        raise HTTPException(503, "Device pairing is temporarily unavailable") from exc
+    if not stored:
+        raise HTTPException(503, "Could not create a unique device pairing code")
+    return {"pairing_code": pairing_code, "expires_in": 300}
+
+
+@app.post("/devices/pair", tags=["Devices"])
+async def pair_device(payload: PairDeviceRequest, request: Request):
+    await _enforce_auth_rate_limit(
+        request,
+        "device-pair",
+        limit=20,
+        window_seconds=60,
+    )
+    redis = await get_redis()
+    if redis is None:
+        raise HTTPException(503, "Device pairing is temporarily unavailable")
+
+    pairing_key = "device:pairing:" + hashlib.sha256(
+        payload.pairing_code.encode("utf-8")
+    ).hexdigest()
+    consume_code = """
+local workspace_id = redis.call('GET', KEYS[1])
+if workspace_id then
+    redis.call('DEL', KEYS[1])
+end
+return workspace_id
+"""
+    try:
+        workspace_id = await redis.eval(consume_code, 1, pairing_key)
+    except Exception as exc:
+        log.exception("Device pairing code could not be verified")
+        raise HTTPException(503, "Device pairing is temporarily unavailable") from exc
+    if not workspace_id:
+        raise HTTPException(401, "Pairing code is invalid, expired, or already used")
+
+    return await _register_device_for_workspace(payload.device, str(workspace_id))
+
+
+@app.post("/devices/register", tags=["Devices"])
+async def register_device(
+    payload: DeviceRegistrationPayload,
+    principal: dict = Depends(require_scope("admin")),
+):
+    workspace_id = payload.workspace_id.strip() if payload.workspace_id else None
+    principal_workspace_id = principal.get("workspace_id")
+    if principal_workspace_id:
+        if workspace_id and workspace_id != principal_workspace_id:
+            raise HTTPException(403, "Device is not assigned to this workspace")
+        workspace_id = principal_workspace_id
+    return await _register_device_for_workspace(payload, workspace_id)
 
 
 class ProcessApprovalRequestPayload(BaseModel):
@@ -3851,14 +4123,24 @@ async def receive_device_metrics(
         "status": "online",
     }
 
-    # Run inference against the shared active model while keeping
-    # temporal/EMA state isolated to this device.
+    # Run inference against the shared fallback model while keeping
+    # temporal/EMA state isolated to this workspace and device.
     try:
         ml = get_remote_inference().score(
             device_id,
             payload.metrics,
+            workspace_id=principal.get("workspace_id", "global"),
         )
         device["ml"] = ml
+        from backend.core.storage.db import record_recovery_samples_for_device
+
+        device["recovery_samples_recorded"] = (
+            await record_recovery_samples_for_device(
+                device_id,
+                float(ml.get("ensemble_score", 0.0)),
+                observed_at=payload.timestamp,
+            )
+        )
 
         # Evaluate this remote device independently from local backend alerts.
         alert_metrics = {
@@ -3946,6 +4228,19 @@ except Exception as _ae:
     log.warning("Action executor unavailable: %s", _ae)
     ACTIONS_OK = False
 
+class ActionVerificationPayload(BaseModel):
+    verified: bool
+    note: Optional[str] = Field(default=None, max_length=2000)
+    rolled_back: bool = False
+    post_action_risk: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+    recovery_window_seconds: Optional[float] = Field(default=None, ge=0.0)
+
+
+class ActionRecoverySamplePayload(BaseModel):
+    risk_score: float = Field(ge=0.0, le=1.0)
+    observed_at: Optional[float] = None
+
+
 @app.get("/actions/available", tags=["Actions"])
 async def list_available_actions(
     failure_type: Optional[str] = None,
@@ -3960,13 +4255,304 @@ async def list_available_actions(
 @app.post("/actions/execute", tags=["Actions"], dependencies=[Depends(require_scope("admin"))])
 async def run_action(
     action_id: str,
+    prediction_id: Optional[str] = None,
+    pre_action_risk: Optional[float] = None,
     principal: dict = Depends(require_scope("admin")),
 ):
     _require_operator(principal)
     if not ACTIONS_OK:
         return {"success": False, "error": "Action executor not available"}
-    result = await asyncio.get_event_loop().run_in_executor(None, _execute_action, action_id)
-    return result
+    import uuid
+
+    from backend.core.storage.db import get_db, save_prediction_action
+
+    if prediction_id and pre_action_risk is None:
+        db = await get_db()
+        if not db:
+            raise HTTPException(status_code=503, detail="Database unavailable")
+        async with db.execute(
+            "SELECT risk_score FROM predictions WHERE prediction_id = ?",
+            (prediction_id,),
+        ) as cur:
+            prediction_row = await cur.fetchone()
+        if prediction_row is None:
+            raise HTTPException(status_code=404, detail="Prediction not found")
+        pre_action_risk = prediction_row["risk_score"]
+
+    execution_id = uuid.uuid4().hex
+    started_at = time.time()
+    await save_prediction_action({
+        "execution_id": execution_id,
+        "prediction_id": prediction_id,
+        "action_id": action_id,
+        "status": "started",
+        "started_at": started_at,
+        "metadata": {
+            "pre_action_risk": pre_action_risk,
+        },
+    })
+
+    try:
+        result = await asyncio.get_event_loop().run_in_executor(
+            None,
+            _execute_action,
+            action_id,
+        )
+        completed_at = time.time()
+        success = bool(isinstance(result, dict) and result.get("success"))
+        await save_prediction_action({
+            "execution_id": execution_id,
+            "prediction_id": prediction_id,
+            "action_id": action_id,
+            "status": "completed" if success else "failed",
+            "started_at": started_at,
+            "completed_at": completed_at,
+            "result": result,
+            "metadata": {
+                "pre_action_risk": pre_action_risk,
+            },
+        })
+        response = dict(result) if isinstance(result, dict) else {
+            "success": success,
+            "result": result,
+        }
+        return {
+            **response,
+            "execution_id": execution_id,
+            "prediction_id": prediction_id,
+            "status": "completed" if success else "failed",
+        }
+    except Exception as exc:
+        await save_prediction_action({
+            "execution_id": execution_id,
+            "prediction_id": prediction_id,
+            "action_id": action_id,
+            "status": "failed",
+            "started_at": started_at,
+            "completed_at": time.time(),
+            "result": {"error": str(exc)},
+        })
+        log.exception("Action execution failed: %s", execution_id)
+        raise HTTPException(status_code=500, detail="Action execution failed") from exc
+
+
+@app.post(
+    "/actions/executions/{execution_id}/samples",
+    tags=["Actions"],
+    dependencies=[Depends(require_scope("admin"))],
+)
+async def record_action_recovery_sample(
+    execution_id: str,
+    payload: ActionRecoverySamplePayload,
+    principal: dict = Depends(require_scope("admin")),
+):
+    _require_operator(principal)
+    from backend.core.storage.db import (
+        load_prediction_action,
+        save_prediction_action,
+    )
+
+    action = await load_prediction_action(execution_id)
+    if action is None:
+        raise HTTPException(status_code=404, detail="Action execution not found")
+    if action.get("status") in {"verified", "rolled_back"}:
+        raise HTTPException(status_code=409, detail="Action execution already verified")
+
+    metadata = action.get("metadata")
+    if isinstance(metadata, str):
+        try:
+            metadata = _json.loads(metadata)
+        except _json.JSONDecodeError:
+            metadata = {}
+    metadata = metadata if isinstance(metadata, dict) else {}
+    samples = metadata.get("recovery_samples")
+    samples = samples if isinstance(samples, list) else []
+    samples.append({
+        "risk_score": payload.risk_score,
+        "observed_at": payload.observed_at or time.time(),
+    })
+    metadata["recovery_samples"] = samples[-60:]
+    action["metadata"] = metadata
+    if not await save_prediction_action(action):
+        raise HTTPException(status_code=503, detail="Could not persist recovery sample")
+
+    return {
+        "execution_id": execution_id,
+        "samples": len(metadata["recovery_samples"]),
+        "latest_risk": payload.risk_score,
+    }
+
+
+@app.post(
+    "/actions/executions/{execution_id}/verify",
+    tags=["Actions"],
+    dependencies=[Depends(require_scope("admin"))],
+)
+async def verify_action_execution(
+    execution_id: str,
+    payload: ActionVerificationPayload,
+    principal: dict = Depends(require_scope("admin")),
+):
+    _require_operator(principal)
+    from backend.core.storage.db import (
+        load_prediction_action,
+        save_prediction_outcome,
+        save_prediction_action,
+    )
+
+    action = await load_prediction_action(execution_id)
+    if action is None:
+        raise HTTPException(status_code=404, detail="Action execution not found")
+    if action.get("status") not in {"completed", "failed", "verified", "rolled_back"}:
+        raise HTTPException(status_code=409, detail="Action execution is not complete")
+    if action.get("verified_at") is not None or action.get("rolled_back_at") is not None:
+        raise HTTPException(status_code=409, detail="Action execution already verified")
+
+    now = time.time()
+    metadata = action.get("metadata")
+    if isinstance(metadata, str):
+        try:
+            metadata = _json.loads(metadata)
+        except _json.JSONDecodeError:
+            metadata = {}
+    metadata = metadata if isinstance(metadata, dict) else {}
+    pre_action_risk = metadata.get("pre_action_risk")
+    recovery_samples = [
+        sample for sample in metadata.get("recovery_samples", [])
+        if isinstance(sample, dict) and sample.get("risk_score") is not None
+    ]
+    post_action_risk = payload.post_action_risk
+    recovery_sample_source = "manual"
+    peak_recovery_risk = None
+    average_recovery_risk = None
+    if post_action_risk is None and recovery_samples:
+        sample_risks = [float(sample["risk_score"]) for sample in recovery_samples]
+        average_recovery_risk = round(sum(sample_risks) / len(sample_risks), 4)
+        peak_recovery_risk = round(max(sample_risks), 4)
+        post_action_risk = average_recovery_risk
+        recovery_sample_source = "recovery_window"
+    if post_action_risk is None:
+        latest_metrics = await get_cached_metrics() or _last_metrics
+        if isinstance(latest_metrics, dict) and latest_metrics:
+            values = [
+                latest_metrics.get("anomaly_score"),
+                latest_metrics.get("cpu_percent", latest_metrics.get("cpu")),
+                latest_metrics.get("memory_percent", latest_metrics.get("memory")),
+                latest_metrics.get("disk_percent", latest_metrics.get("disk")),
+            ]
+            numeric_values = []
+            for value in values:
+                try:
+                    if value is not None:
+                        numeric_values.append(float(value))
+                except (TypeError, ValueError):
+                    continue
+            if numeric_values:
+                normalized = [
+                    value if value <= 1 else value / 100
+                    for value in numeric_values
+                ]
+                post_action_risk = round(max(0.0, min(1.0, max(normalized))), 4)
+                recovery_sample_source = "latest_telemetry"
+    risk_reduction = None
+    if pre_action_risk is not None and post_action_risk is not None:
+        risk_reduction = round(
+            max(-1.0, min(1.0, float(pre_action_risk) - post_action_risk)),
+            4,
+        )
+    sustained_recovery = (
+        len(recovery_samples) >= 3
+        and (payload.recovery_window_seconds or 0) >= 30
+    )
+    prevention_confidence = (
+        "high"
+        if payload.verified and risk_reduction is not None
+        and risk_reduction >= 0.1 and sustained_recovery
+        else "low" if payload.verified
+        else "unverified"
+    )
+    action["status"] = "rolled_back" if payload.rolled_back else "verified"
+    action["verified_at"] = now
+    action["rolled_back_at"] = now if payload.rolled_back else None
+    action["verification"] = {
+        "verified": payload.verified,
+        "note": payload.note,
+        "post_action_risk": post_action_risk,
+        "recovery_window_seconds": payload.recovery_window_seconds,
+        "risk_reduction": risk_reduction,
+        "prevention_confidence": prevention_confidence,
+        "recovery_sample_source": recovery_sample_source,
+        "recovery_sample_count": len(recovery_samples),
+        "peak_recovery_risk": peak_recovery_risk,
+        "average_recovery_risk": average_recovery_risk,
+    }
+    if not await save_prediction_action(action):
+        raise HTTPException(status_code=503, detail="Could not persist action verification")
+
+    try:
+        from backend.core.learning_engine import get_learning_engine
+
+        learning_status = "partial" if (
+            payload.rolled_back
+            or (
+                payload.verified
+            and (
+                risk_reduction is None
+                or risk_reduction < 0.1
+                or not sustained_recovery
+            )
+            )
+        ) else ("success" if payload.verified else "failed")
+        get_learning_engine(
+            principal.get("workspace_id", "global")
+        ).record_outcome(
+            action.get("action_id"),
+            {"status": learning_status, "verified": payload.verified},
+            trusted=True,
+        )
+    except (RuntimeError, ValueError) as exc:
+        log.error("Failed to update learning from %s: %s", execution_id, exc)
+        raise HTTPException(
+            status_code=503,
+            detail="Action verified but learning update failed",
+        ) from exc
+
+    prediction_outcome_recorded = False
+    if (
+        action.get("prediction_id")
+        and prevention_confidence == "high"
+    ):
+        prediction_id = action["prediction_id"]
+        prediction_outcome_recorded = await save_prediction_outcome({
+            "prediction_id": prediction_id,
+            "outcome": "prevented",
+            "false_positive": False,
+            "false_negative": False,
+            "prevented": True,
+            "lead_time_seconds": None,
+        })
+        if prediction_outcome_recorded:
+            from backend.core.storage.db import mark_prediction_resolved
+
+            await mark_prediction_resolved(prediction_id)
+
+    return {
+        "execution_id": execution_id,
+        "status": action["status"],
+        "verified": payload.verified,
+        "rolled_back": payload.rolled_back,
+        "verified_at": now,
+        "learning_updated": True,
+        "pre_action_risk": pre_action_risk,
+        "post_action_risk": post_action_risk,
+        "risk_reduction": risk_reduction,
+        "prevention_confidence": prevention_confidence,
+        "recovery_sample_source": recovery_sample_source,
+        "recovery_sample_count": len(recovery_samples),
+        "peak_recovery_risk": peak_recovery_risk,
+        "average_recovery_risk": average_recovery_risk,
+        "prediction_outcome_recorded": prediction_outcome_recorded,
+    }
 
 
 @app.post("/judgment/actions/{action_id}/resolve-escalation", tags=["Actions"])

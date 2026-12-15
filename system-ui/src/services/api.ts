@@ -78,6 +78,95 @@ export async function fetchSystemStatus() {
   return response.data;
 }
 
+export interface AuthenticatedAccount {
+  subject: string;
+  scope: string;
+  workspace_id: string | null;
+  demo: boolean;
+}
+
+export async function fetchAuthenticatedAccount(): Promise<AuthenticatedAccount> {
+  const { data } = await api.get<AuthenticatedAccount>("/auth/me");
+  return data;
+}
+
+export interface DemoOverview {
+  source: "synthetic_demo";
+  label: string;
+  device_name: string;
+  status: string;
+  metrics: {
+    cpu_percent: number;
+    memory: number;
+    disk_percent: number;
+    network_sent_bytes_per_sec: number;
+    network_recv_bytes_per_sec: number;
+  };
+  history: Array<{ time: string; cpu: number; memory: number }>;
+  alerts: Array<{ severity: string; message: string }>;
+}
+
+export async function fetchDemoOverview(): Promise<DemoOverview> {
+  const { data } = await api.get<DemoOverview>("/demo/overview");
+  return data;
+}
+
+export async function createDevicePairingCode(): Promise<{
+  pairing_code: string;
+  expires_in: number;
+}> {
+  const { data } = await api.post<{
+    pairing_code: string;
+    expires_in: number;
+  }>("/devices/pairing-codes");
+  return data;
+}
+
+export interface ManagedDevice {
+  device_id: string;
+  device_name: string;
+  os: string;
+  os_version?: string;
+  hostname?: string;
+  status: "online" | "offline" | string;
+  last_seen_s?: number | null;
+  metrics?: Record<string, unknown>;
+  processes?: unknown[];
+}
+
+export interface RegisterDeviceRequest {
+  device_id: string;
+  device_name: string;
+  os: string;
+  os_version?: string;
+  hostname?: string;
+  capabilities?: string[];
+}
+
+export interface RegisterDeviceResponse {
+  registered: boolean;
+  device_id: string;
+  credential: string;
+  credential_scope: string;
+  credential_device_id: string;
+  workspace_id?: string | null;
+}
+
+export async function fetchDevices(): Promise<ManagedDevice[]> {
+  const { data } = await api.get<ManagedDevice[]>("/devices");
+  return Array.isArray(data) ? data : [];
+}
+
+export async function registerDevice(
+  payload: RegisterDeviceRequest,
+): Promise<RegisterDeviceResponse> {
+  const { data } = await api.post<RegisterDeviceResponse>(
+    "/devices/register",
+    payload,
+  );
+  return data;
+}
+
 
 // ==================== COGNITIVE API ====================
 
@@ -109,8 +198,25 @@ export interface PredictionAccuracy {
   incorrect_predictions?: number;
   false_positives?: number;
   false_negatives?: number;
+  prevented_predictions?: number;
   accuracy?: number | null;
+  prevention_rate?: number | null;
+  false_positive_rate?: number | null;
+  false_negative_rate?: number | null;
   average_lead_time_seconds?: number | null;
+  baseline?: {
+    name?: string;
+    threshold?: number;
+    precision?: number | null;
+    recall?: number | null;
+  };
+  calibration?: Array<{
+    range?: string;
+    samples?: number;
+    predicted_confidence?: number;
+    observed_success_rate?: number;
+    calibration_error?: number;
+  }>;
 }
 
 export async function fetchPredictionAccuracy(): Promise<PredictionAccuracy> {
@@ -129,12 +235,13 @@ export async function acknowledgeCognitivePrediction(id: string) {
 
 export async function resolveCognitivePrediction(
   id: string,
-  wasCorrect: boolean
+  wasCorrect: boolean,
+  prevented = false,
 ) {
   const { data } = await api.post(
     `/cognitive/predictions/${encodeURIComponent(id)}/resolve`,
     undefined,
-    { params: { was_correct: wasCorrect } }
+    { params: { was_correct: wasCorrect, prevented } }
   );
   return data;
 }
@@ -263,6 +370,22 @@ export interface CognitiveIncident {
   timeline?: CognitiveIncidentTimelineEntry[];
   plain_timeline?: string;
   likely_contributors?: CognitiveIncidentContributor[];
+  severity?: string;
+  device_id?: string;
+  status?: "open" | "investigating" | "resolved" | string;
+  assignee?: string;
+  notes?: Array<{ text?: string; created_at?: number }>;
+}
+
+export async function updateCognitiveIncidentWorkflow(
+  incidentId: string,
+  payload: { status?: "open" | "investigating" | "resolved"; assignee?: string; note?: string },
+) {
+  const { data } = await api.patch<CognitiveIncident>(
+    `/cognitive/incidents/${encodeURIComponent(incidentId)}/workflow`,
+    payload,
+  );
+  return data;
 }
 
 export async function fetchCognitiveNotifications() {

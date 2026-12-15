@@ -14,6 +14,13 @@ from backend.core.actions.action_executor import (
 )
 from backend.core.learning_engine import get_learning_engine
 
+_confidence_calibration_error = None
+
+
+def set_confidence_calibration_error(value):
+    global _confidence_calibration_error
+    _confidence_calibration_error = value
+
 
 class DecisionEngineV2:
 
@@ -325,6 +332,82 @@ class DecisionEngineV2:
             auto_execute = False
             reason = f"{reason} → low learned reliability requires confirmation"
 
+        collection = metrics.get("collection")
+        collection = collection if isinstance(collection, dict) else {}
+        sample_age = metrics.get("sample_age_seconds", collection.get("sample_age_seconds"))
+        quality_status = str(
+            metrics.get("data_quality_status")
+            or collection.get("state")
+            or "unknown"
+        ).lower()
+        try:
+            sample_age = float(sample_age) if sample_age is not None else None
+        except (TypeError, ValueError):
+            sample_age = None
+
+        # A stale or explicitly degraded sample can still be displayed and
+        # explained, but it is not sufficient evidence for autonomous action.
+        evidence_degraded = quality_status in {"stale", "stopped", "degraded", "unavailable"}
+        evidence_stale = sample_age is not None and sample_age > 30
+        if evidence_degraded or evidence_stale:
+            auto_execute = False
+            confidence = min(confidence, 0.55)
+            reason = f"{reason} → stale or degraded evidence requires confirmation"
+
+        drift_status = str(
+            metrics.get("drift_status")
+            or collection.get("drift_status")
+            or "stable"
+        ).lower()
+        drift_elevated = drift_status == "elevated"
+        if drift_elevated:
+            auto_execute = False
+            confidence = min(confidence, 0.60)
+            reason = f"{reason} → elevated behavior drift requires confirmation"
+
+        calibration_error = metrics.get(
+            "confidence_calibration_error",
+            collection.get(
+                "confidence_calibration_error",
+                _confidence_calibration_error,
+            ),
+        )
+        try:
+            calibration_error = (
+                float(calibration_error)
+                if calibration_error is not None
+                else None
+            )
+        except (TypeError, ValueError):
+            calibration_error = None
+        calibration_degraded = (
+            calibration_error is not None and calibration_error > 0.15
+        )
+        if calibration_degraded:
+            auto_execute = False
+            confidence = min(confidence, 0.60)
+            reason = f"{reason} → confidence calibration degraded"
+
+        temporal = metrics.get("temporal")
+        temporal = temporal if isinstance(temporal, dict) else {}
+        data_points = temporal.get("data_points", metrics.get("sample_count"))
+        try:
+            data_points = int(data_points) if data_points is not None else None
+        except (TypeError, ValueError):
+            data_points = None
+        evidence_insufficient = quality_status in {"starting", "warming_up"} or (
+            data_points is not None and data_points < 10
+        )
+        uncertainty_reason = None
+        if evidence_insufficient:
+            auto_execute = False
+            confidence = min(confidence, 0.45)
+            final_action = "observe"
+            uncertainty_reason = (
+                "insufficient temporal evidence; waiting for a stable telemetry window"
+            )
+            reason = f"{reason} → abstaining until evidence is sufficient"
+
         # -------------------------------------------------
         # 🧠 BUILD DECISION
         # -------------------------------------------------
@@ -349,6 +432,24 @@ class DecisionEngineV2:
                 "workspace_id": workspace_id,
                 "learning_weight": learning_weight,
                 "learning": learning_stats,
+                "evidence_quality": {
+                    "status": quality_status,
+                    "sample_age_seconds": sample_age,
+                    "data_points": data_points,
+                    "autonomous_action_allowed": not (
+                        evidence_degraded or evidence_stale or evidence_insufficient
+                        or drift_elevated
+                        or calibration_degraded
+                    ),
+                    "drift_status": drift_status,
+                    "drift_score": metrics.get(
+                        "drift_score",
+                        collection.get("drift_score"),
+                    ),
+                    "confidence_calibration_error": calibration_error,
+                },
+                "abstained": evidence_insufficient,
+                "uncertainty_reason": uncertainty_reason,
                 "caused_by": primary_cause.get("caused_by"),
                 "impact_chain": primary_cause.get("impact_chain", []),
                 "application_attribution": application_attribution

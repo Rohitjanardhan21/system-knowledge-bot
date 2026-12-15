@@ -137,6 +137,48 @@ class ModelVersionRegistry:
         with open(path) as f:
             return json.load(f)
 
+    def evaluate_activation(
+        self,
+        model_name: str,
+        version_id: str,
+        baseline_metrics: Optional[dict] = None,
+    ) -> dict:
+        versions = self._registry.get(model_name, [])
+        candidate = next(
+            (v for v in versions if v["version_id"] == version_id),
+            None,
+        )
+        if not candidate:
+            return {"eligible": False, "reason": "candidate_not_found"}
+
+        current = next((v for v in versions if v.get("active")), None)
+        candidate_score = float(candidate.get("ensemble_score", 0.0))
+        current_score = float(current.get("ensemble_score", 0.0)) if current else None
+        candidate_loss = float(candidate.get("metrics", {}).get("lstm_loss", 0.0))
+        current_loss = (
+            float(current.get("metrics", {}).get("lstm_loss", 0.0))
+            if current else None
+        )
+        checks = []
+        if current_score is not None:
+            checks.append(candidate_score <= current_score * 1.05)
+        if current_loss is not None and current_loss > 0:
+            checks.append(candidate_loss <= current_loss * 1.10)
+        if baseline_metrics:
+            baseline_score = float(baseline_metrics.get("ensemble_score", 0.0))
+            if baseline_score > 0:
+                checks.append(candidate_score <= baseline_score * 1.05)
+
+        eligible = all(checks) if checks else True
+        return {
+            "eligible": eligible,
+            "reason": "passed_quality_gate" if eligible else "candidate_regressed",
+            "candidate_version": version_id,
+            "current_version": current.get("version_id") if current else None,
+            "checks_passed": sum(checks),
+            "checks_total": len(checks),
+        }
+
     def rollback(self, model_name: str) -> Optional[tuple[str, dict]]:
         """Rollback to the second-most-recent version."""
         versions = sorted(

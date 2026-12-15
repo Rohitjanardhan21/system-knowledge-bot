@@ -31,6 +31,23 @@ export async function login(
   return tokens;
 }
 
+export async function fetchAuthOptions(): Promise<{ demo_access_enabled: boolean }> {
+  const response = await axios.get<{ demo_access_enabled: boolean }>(
+    `${API_BASE}/auth/options`,
+  );
+  return response.data;
+}
+
+export async function loginAsDemo(): Promise<TokenResponse> {
+  const response = await axios.post<TokenResponse>(`${API_BASE}/auth/demo`);
+  const tokens = response.data;
+
+  sessionStorage.setItem(ACCESS_TOKEN_KEY, tokens.access_token);
+  sessionStorage.setItem(REFRESH_TOKEN_KEY, tokens.refresh_token);
+
+  return tokens;
+}
+
 export async function registerPersonalAccount(
   email: string,
   password: string,
