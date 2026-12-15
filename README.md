@@ -22,6 +22,37 @@ Do not mount the legacy `frontend/` directory over Nginx's document root.
 If port 80 is already occupied, set `CVIS_HTTP_PORT=18080` in `.env` and open
 http://localhost:18080 instead.
 
+Docker backend telemetry measures the backend's Linux container/VM, not the
+machine running the browser. To display actual host CPU, memory, root/system
+volume, network rates, and process telemetry, run the cross-platform host
+collector on the machine to be monitored.
+
+```powershell
+py -3.12 -m venv .venv-host
+.\.venv-host\Scripts\python.exe -m pip install -r requirements-host-agent.txt
+.\.venv-host\Scripts\python.exe host_telemetry_agent.py
+```
+
+On macOS or Linux:
+
+```bash
+python3 -m venv .venv-host
+./.venv-host/bin/python -m pip install -r requirements-host-agent.txt
+./.venv-host/bin/python host_telemetry_agent.py
+```
+
+For a hosted personal account, sign in to the browser dashboard, choose
+**Connect this computer**, generate a one-time pairing code, then run the
+collector with the displayed `--pair` command on the computer to monitor, then
+paste the code into the agent's hidden prompt. The code expires after five
+minutes and can be used once. The agent stores its device credential locally
+and sends measured host samples to the backend every five seconds. Windows
+credentials use DPAPI; macOS/Linux use the system keyring when available. If
+no keyring is available, the agent warns and stores the credential in an
+owner-only file with mode `0600`. Keep the process running while viewing the
+dashboard; press Ctrl+C to stop it. The legacy admin-registration flow remains
+available for self-hosted operators. Remote backends require HTTPS.
+
 
 ## Architecture
 
@@ -73,17 +104,17 @@ For a production-like local install, use the Docker quickstart.
 
 ### Browser demo access and host telemetry
 
-Browser access is authenticated by default. To expose a **Continue as guest**
-option for a demo, set `CVIS_DEMO_ACCESS=true` in the backend environment and
-restart the backend. Guest sessions are read-only; the server enforces this
-restriction, and demo entry is rate-limited. Enable it only when the telemetry
-and data exposed by that backend are safe to show publicly.
+The login page always offers **Continue as guest** unless
+`CVIS_DEMO_ACCESS=false` is explicitly set. Guests see a read-only synthetic
+demo dashboard; backend authorization also blocks their tokens from live
+telemetry and other dashboard APIs. Demo entry is rate-limited.
 
 A browser cannot read CPU, memory, disk, or process details from the visitor's
-computer. The dashboard displays telemetry collected by the backend (often its
-container/server). To monitor a visitor's own computer, they must install and
-run a local desktop app or host collector that sends telemetry to the backend.
-The guest demo describes which machine its telemetry represents.
+computer. Signed-in personal accounts can pair the installed host collector to
+their workspace using a short-lived, single-use code in **Connect this
+computer**. Their personal dashboard displays only devices associated with
+their account. The guest demo uses synthetic sample data and never displays a
+visitor's or backend host's live readings.
 
 ## Windows desktop build
 
@@ -116,8 +147,9 @@ available for authentication rate limiting and token revocation. Account and
 personal-workspace identity records are stored in the persistent SQLite
 database selected by `DB_PATH` (the Docker Compose `db_data` volume by default).
 Personal accounts currently receive read-only API access; the existing
-administrator login remains separate. This milestone does not sync diagnostic
-logs or enable enterprise organizations.
+administrator login remains separate. Personal accounts can pair their own
+host collector from the dashboard; collector credentials are scoped to one
+device. This does not sync diagnostic logs or enable enterprise organizations.
 
 On first launch, choose **Background monitoring** or **On-demand**. CVIS remembers
 the selection in `%LOCALAPPDATA%\CVIS\settings.json`; change it later in the
@@ -354,29 +386,61 @@ cvis_alerts_rules_active   cvis_model_versions_total cvis_disk_percent
 ## Backup & restore
 
 ```bash
-# Create a snapshot (model weights + application data + Redis + .env digest)
+# Create a snapshot (SQLite + PostgreSQL + model weights + Redis)
 bash scripts/backup.sh backup
 
 # List snapshots
 bash scripts/backup.sh list
 
-# Restore a specific snapshot
-bash scripts/backup.sh restore 20240115T143022
-
-# Verify archive integrity
+# Verify archive, SQLite integrity, and PostgreSQL dump readability
 bash scripts/backup.sh verify 20240115T143022
+
+# Restore a specific snapshot (interactive; makes pre-restore database dumps)
+bash scripts/backup.sh restore 20240115T143022
 
 # Install daily 02:00 UTC cron
 bash scripts/backup.sh cron-install
 
-# Optional S3 offsite
+# Optional offsite copy; production archives are age-encrypted before upload
 BACKUP_S3_BUCKET=s3://mybucket/cvis bash scripts/backup.sh backup
 ```
 
-`backup.sh` reads the named Docker volumes from the backend and Redis
-containers, so run it while the Compose stack is available. The deployment
-update command creates a snapshot before rebuilding; if its smoke tests fail,
-it resets the checkout and rebuilds the previous version automatically.
+Run backups while the Compose stack is available. SQLite snapshots use the
+SQLite online-backup API so committed WAL data is included consistently.
+Production backups also require `CVIS_DATABASE_URL`; PostgreSQL snapshots use
+`pg_dump` custom archives, and verification checks them with `pg_restore`.
+Install PostgreSQL client tools matching the server's major version on the host
+running this script. Restore requires a reachable PostgreSQL server and replaces
+objects represented in the archive in one transaction. The script creates
+separate pre-restore SQLite and PostgreSQL dumps before changing either database.
+Restoring the two database engines is not a single cross-database transaction;
+if a restore stops partway through, use the pre-restore paths printed by the
+script to roll back the database already changed.
+
+Production backups require [age](https://age-encryption.org/) and a recipient.
+Generate the key pair on a trusted administration machine:
+
+```bash
+age-keygen -o /secure/path/cvis-backup-identity.txt
+# Put the printed age1... public recipient in the backup host's environment.
+export BACKUP_AGE_RECIPIENT=age1...
+# Keep the private identity outside the backup host; set this for restore/verify.
+export BACKUP_AGE_IDENTITY=/secure/path/cvis-backup-identity.txt
+```
+
+When a recipient is configured (required in production), archives and
+pre-restore database copies are encrypted with that key. Keep the private
+identity separately and test that it can decrypt a backup.
+The backup directory is restricted to the current user. Configure S3 credentials
+and a bucket policy suitable for your retention requirements before enabling
+offsite uploads; uploads also request S3 server-side AES-256 encryption. A
+failed upload fails the backup command. The `cron-install` command includes the
+recipient and S3 bucket in the scheduled job; provide AWS access through the
+host's normal AWS profile or role.
+
+The deployment update command creates a snapshot before rebuilding; if its
+smoke tests fail, it resets the checkout and rebuilds the previous version
+automatically.
 
 ---
 

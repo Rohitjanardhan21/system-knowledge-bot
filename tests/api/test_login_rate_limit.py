@@ -113,8 +113,21 @@ def test_login_fails_closed_when_redis_is_unavailable(
     assert response.status_code == 503
 
 
-def test_demo_access_is_disabled_by_default(login_client, monkeypatch):
+def test_demo_access_is_enabled_by_default(login_client, monkeypatch):
     monkeypatch.delenv("CVIS_DEMO_ACCESS", raising=False)
+
+    assert login_client.get("/auth/options").json() == {
+        "demo_access_enabled": True
+    }
+    redis = RedisCounterStub()
+    monkeypatch.setattr(main, "get_redis", async_return(redis))
+
+    response = login_client.post("/auth/demo")
+    assert response.status_code == 200
+
+
+def test_demo_access_can_be_disabled_explicitly(login_client, monkeypatch):
+    monkeypatch.setenv("CVIS_DEMO_ACCESS", "false")
 
     assert login_client.get("/auth/options").json() == {
         "demo_access_enabled": False
@@ -158,6 +171,13 @@ def test_demo_token_cannot_use_write_methods(login_client, monkeypatch):
     headers = {"Authorization": "Bearer demo-access-token"}
 
     read_response = login_client.get("/auth/me", headers=headers)
+    live_status_response = login_client.get("/os/status", headers=headers)
+    devices_response = login_client.get("/devices", headers=headers)
+    pairing_response = login_client.post(
+        "/devices/pairing-codes",
+        headers=headers,
+    )
+    demo_response = login_client.get("/demo/overview", headers=headers)
     write_response = login_client.post(
         "/diagnostics/analyze",
         headers=headers,
@@ -165,6 +185,12 @@ def test_demo_token_cannot_use_write_methods(login_client, monkeypatch):
     )
 
     assert read_response.status_code == 200
+    assert read_response.json()["demo"] is True
+    assert live_status_response.status_code == 403
+    assert devices_response.status_code == 403
+    assert pairing_response.status_code == 403
+    assert demo_response.status_code == 200
+    assert demo_response.json()["source"] == "synthetic_demo"
     assert write_response.status_code == 403
     assert write_response.json()["detail"] == "Demo sessions are read-only"
 

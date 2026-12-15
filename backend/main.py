@@ -14,6 +14,7 @@ if BASE_DIR not in sys.path:
 
 import asyncio
 import hashlib
+import secrets
 import json as _json
 import sqlite3
 import asyncpg
@@ -21,6 +22,7 @@ import threading
 import time
 import os
 import platform
+from concurrent.futures import CancelledError, Future as ConcurrentFuture, TimeoutError
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal, Optional, cast
@@ -76,6 +78,10 @@ import logging
 setup_logging()
 log = logging.getLogger("cvis.main")
 
+from backend.core.configuration import require_valid_runtime_configuration
+
+require_valid_runtime_configuration()
+
 try:
     from backend.core.cognitive.failure_dna       import get_dna_engine
     from backend.core.cognitive.forecaster         import get_forecaster
@@ -121,6 +127,7 @@ _last_collector_error = ""
 _collector_iterations = 0
 _collector_gap_count = 0
 _COLLECTOR_WARMUP_S = 30.0
+_collector_persistence_futures: set[ConcurrentFuture] = set()
 _process_trend_history: deque = deque(maxlen=3600)
 _memory_usage_history: deque = deque(maxlen=3600)
 _network_io_state = {
@@ -891,6 +898,36 @@ async def _push_and_persist(metrics: dict, scores):
         log.exception("Event pipeline failed: %s", exc)
 
 
+def _schedule_collector_persistence(metrics: dict, scores) -> None:
+    loop = _event_loop
+    if loop is None or loop.is_closed():
+        return
+    if not loop.is_running():
+        return
+
+    persist_coro = _push_and_persist(dict(metrics), scores)
+    try:
+        future = asyncio.run_coroutine_threadsafe(persist_coro, loop)
+    except RuntimeError:
+        persist_coro.close()
+        return
+
+    _collector_persistence_futures.add(future)
+
+    def _complete(finished: ConcurrentFuture) -> None:
+        _collector_persistence_futures.discard(finished)
+        try:
+            finished.result()
+        except asyncio.CancelledError:
+            return
+        except CancelledError:
+            return
+        except Exception as exc:
+            log.exception("Collector persistence task failed: %s", exc)
+
+    future.add_done_callback(_complete)
+
+
 def _record_process_crash(event: dict) -> None:
     if not COGNITIVE_OK:
         return
@@ -992,15 +1029,8 @@ def _collect():
                 _last_collector_error = ""
                 _collector_iterations += 1
 
-            # Guard against closed loop (Windows shutdown race)
-            if _event_loop and not _event_loop.is_closed():
-                try:
-                    merged = dict(_last_metrics)
-                    asyncio.run_coroutine_threadsafe(
-                        _push_and_persist(merged, scores), _event_loop
-                    )
-                except RuntimeError:
-                    pass
+            # The event loop may close between the liveness check and scheduling.
+            _schedule_collector_persistence(_last_metrics, scores)
 
             if COGNITIVE_OK:
                 try:
@@ -1312,6 +1342,16 @@ async def lifespan(app: FastAPI):
         await asyncio.to_thread(_collector_thread.join, 5.0)
         if _collector_thread.is_alive():
             log.warning("Collector thread did not stop within shutdown timeout")
+    persistence_futures = tuple(_collector_persistence_futures)
+    for future in persistence_futures:
+        try:
+            await asyncio.to_thread(future.result, 2.0)
+        except (CancelledError, TimeoutError):
+            pass
+        except Exception as exc:
+            log.exception("Collector persistence task failed during shutdown: %s", exc)
+        finally:
+            _collector_persistence_futures.discard(future)
     try:
         await close_redis_store()
     finally:
@@ -1531,7 +1571,7 @@ _USERS = (
 
 
 def _demo_access_enabled() -> bool:
-    return os.environ.get("CVIS_DEMO_ACCESS", "").strip().lower() in {
+    return os.environ.get("CVIS_DEMO_ACCESS", "true").strip().lower() in {
         "1",
         "true",
         "yes",
@@ -1797,7 +1837,42 @@ async def current_account(principal: dict = Depends(require_scope("read"))):
         "subject": principal.get("sub") or principal.get("name"),
         "scope": principal.get("scope", "read"),
         "workspace_id": principal.get("workspace_id"),
+        "demo": principal.get("demo") is True,
         "auth_source": principal.get("_source"),
+    }
+
+
+@app.get(
+    "/demo/overview",
+    tags=["Demo"],
+    dependencies=[Depends(require_scope("read"))],
+)
+async def demo_overview():
+    return {
+        "source": "synthetic_demo",
+        "label": "DEMO DATA — NOT LIVE TELEMETRY",
+        "device_name": "CVIS Demo Workstation",
+        "status": "online",
+        "metrics": {
+            "cpu_percent": 42.1,
+            "memory": 67.4,
+            "disk_percent": 58.2,
+            "network_sent_bytes_per_sec": 18432.0,
+            "network_recv_bytes_per_sec": 49152.0,
+        },
+        "history": [
+            {"time": "10:00", "cpu": 38, "memory": 64},
+            {"time": "10:05", "cpu": 44, "memory": 65},
+            {"time": "10:10", "cpu": 41, "memory": 66},
+            {"time": "10:15", "cpu": 52, "memory": 67},
+            {"time": "10:20", "cpu": 42, "memory": 67},
+        ],
+        "alerts": [
+            {
+                "severity": "info",
+                "message": "Demo alert: CPU usage briefly exceeded the example threshold.",
+            },
+        ],
     }
 
 
@@ -3328,57 +3403,42 @@ class DeviceRegistrationPayload(BaseModel):
     workspace_id: str | None = None
 
 
-@app.post("/devices/register", tags=["Devices"])
-async def register_device(
+class PairDeviceRequest(BaseModel):
+    pairing_code: str = Field(..., min_length=16, max_length=128)
+    device: DeviceRegistrationPayload
+
+
+async def _register_device_for_workspace(
     payload: DeviceRegistrationPayload,
-    principal: dict = Depends(require_scope("admin")),
-):
+    workspace_id: str | None,
+) -> dict:
     device_id = payload.device_id.strip()
 
     if not device_id:
         raise HTTPException(400, "device_id is required")
-
     if len(device_id) > 128:
         raise HTTPException(400, "device_id is too long")
-
     if not payload.device_name.strip():
         raise HTTPException(400, "device_name is required")
-
     if not payload.os.strip():
         raise HTTPException(400, "os is required")
 
-    workspace_id = payload.workspace_id.strip() if payload.workspace_id else None
-    principal_workspace_id = principal.get("workspace_id")
-    if principal_workspace_id:
-        if workspace_id and workspace_id != principal_workspace_id:
-            raise HTTPException(403, "Device is not assigned to this workspace")
-        workspace_id = principal_workspace_id
-
     redis = await get_redis()
-
     if redis is None:
-        raise HTTPException(
-            503,
-            "Device registration persistence unavailable",
-        )
+        raise HTTPException(503, "Device registration persistence unavailable")
 
     registry_key = f"device:registry:{device_id}"
-
     try:
         if await redis.exists(registry_key):
             raise HTTPException(409, "Device is already registered")
     except HTTPException:
         raise
     except Exception as exc:
-        log.exception(
-            "Failed to check registration for device %s: %s",
-            device_id,
-            exc,
-        )
+        log.exception("Failed to check registration for device %s", device_id)
         raise HTTPException(
             503,
             "Device registration persistence unavailable",
-        )
+        ) from exc
 
     registration = {
         "device_id": device_id,
@@ -3394,33 +3454,25 @@ async def register_device(
 
     try:
         await redis.hset(
-                registry_key,
-                mapping={
-                    "device_id": registration["device_id"],
-                    "device_name": registration["device_name"],
-                    "os": registration["os"],
-                    "os_version": registration["os_version"],
-                    "hostname": registration["hostname"],
-                    "capabilities": _json.dumps(registration["capabilities"]),
-                    "workspace_id": registration["workspace_id"] or "",
-                    "registered_at": str(registration["registered_at"]),
-                    "status": registration["status"],
-                },
+            registry_key,
+            mapping={
+                "device_id": registration["device_id"],
+                "device_name": registration["device_name"],
+                "os": registration["os"],
+                "os_version": registration["os_version"],
+                "hostname": registration["hostname"],
+                "capabilities": _json.dumps(registration["capabilities"]),
+                "workspace_id": registration["workspace_id"] or "",
+                "registered_at": str(registration["registered_at"]),
+                "status": registration["status"],
+            },
         )
     except Exception as exc:
-        log.exception(
-            "Failed to persist registration for device %s: %s",
-            device_id,
-            exc,
-        )
+        log.exception("Failed to persist registration for device %s", device_id)
         raise HTTPException(
             503,
             "Device registration persistence unavailable",
-        )
-
-    # Device identity is supplied by the agent and becomes the binding
-    # identity for its telemetry credential.
-    from backend.core.auth.auth import create_api_key
+        ) from exc
 
     try:
         api_key = await create_api_key(
@@ -3429,18 +3481,11 @@ async def register_device(
             device_id=device_id,
         )
     except Exception as exc:
-        # Do not leave a registry entry behind if credential issuance fails.
         try:
             await redis.delete(registry_key)
         except Exception:
-            log.exception(
-                "Failed to roll back registration for device %s",
-                device_id,
-            )
-        raise HTTPException(
-            503,
-            "Device credential issuance failed",
-        ) from exc
+            log.exception("Failed to roll back registration for device %s", device_id)
+        raise HTTPException(503, "Device credential issuance failed") from exc
 
     _devices[device_id] = {
         **registration,
@@ -3448,7 +3493,6 @@ async def register_device(
         "metrics": {},
         "processes": [],
     }
-
     return {
         "registered": True,
         "device_id": device_id,
@@ -3457,6 +3501,90 @@ async def register_device(
         "credential_device_id": device_id,
         "workspace_id": workspace_id,
     }
+
+
+@app.post("/devices/pairing-codes", tags=["Devices"])
+async def create_device_pairing_code(
+    request: Request,
+    principal: dict = Depends(require_scope("read")),
+):
+    workspace_id = principal.get("workspace_id")
+    if not workspace_id:
+        raise HTTPException(
+            403,
+            "Host collector pairing is available to registered personal accounts",
+        )
+
+    await _enforce_auth_rate_limit(
+        request,
+        "device-pairing-code",
+        limit=5,
+        window_seconds=60,
+        identity=workspace_id,
+    )
+    redis = await get_redis()
+    if redis is None:
+        raise HTTPException(503, "Device pairing is temporarily unavailable")
+
+    pairing_code = secrets.token_urlsafe(24)
+    pairing_key = "device:pairing:" + hashlib.sha256(
+        pairing_code.encode("utf-8")
+    ).hexdigest()
+    try:
+        stored = await redis.set(pairing_key, workspace_id, ex=300, nx=True)
+    except Exception as exc:
+        log.exception("Device pairing code could not be stored")
+        raise HTTPException(503, "Device pairing is temporarily unavailable") from exc
+    if not stored:
+        raise HTTPException(503, "Could not create a unique device pairing code")
+    return {"pairing_code": pairing_code, "expires_in": 300}
+
+
+@app.post("/devices/pair", tags=["Devices"])
+async def pair_device(payload: PairDeviceRequest, request: Request):
+    await _enforce_auth_rate_limit(
+        request,
+        "device-pair",
+        limit=20,
+        window_seconds=60,
+    )
+    redis = await get_redis()
+    if redis is None:
+        raise HTTPException(503, "Device pairing is temporarily unavailable")
+
+    pairing_key = "device:pairing:" + hashlib.sha256(
+        payload.pairing_code.encode("utf-8")
+    ).hexdigest()
+    consume_code = """
+local workspace_id = redis.call('GET', KEYS[1])
+if workspace_id then
+    redis.call('DEL', KEYS[1])
+end
+return workspace_id
+"""
+    try:
+        workspace_id = await redis.eval(consume_code, 1, pairing_key)
+    except Exception as exc:
+        log.exception("Device pairing code could not be verified")
+        raise HTTPException(503, "Device pairing is temporarily unavailable") from exc
+    if not workspace_id:
+        raise HTTPException(401, "Pairing code is invalid, expired, or already used")
+
+    return await _register_device_for_workspace(payload.device, str(workspace_id))
+
+
+@app.post("/devices/register", tags=["Devices"])
+async def register_device(
+    payload: DeviceRegistrationPayload,
+    principal: dict = Depends(require_scope("admin")),
+):
+    workspace_id = payload.workspace_id.strip() if payload.workspace_id else None
+    principal_workspace_id = principal.get("workspace_id")
+    if principal_workspace_id:
+        if workspace_id and workspace_id != principal_workspace_id:
+            raise HTTPException(403, "Device is not assigned to this workspace")
+        workspace_id = principal_workspace_id
+    return await _register_device_for_workspace(payload, workspace_id)
 
 
 class ProcessApprovalRequestPayload(BaseModel):

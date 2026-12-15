@@ -78,6 +78,50 @@ export async function fetchSystemStatus() {
   return response.data;
 }
 
+export interface AuthenticatedAccount {
+  subject: string;
+  scope: string;
+  workspace_id: string | null;
+  demo: boolean;
+}
+
+export async function fetchAuthenticatedAccount(): Promise<AuthenticatedAccount> {
+  const { data } = await api.get<AuthenticatedAccount>("/auth/me");
+  return data;
+}
+
+export interface DemoOverview {
+  source: "synthetic_demo";
+  label: string;
+  device_name: string;
+  status: string;
+  metrics: {
+    cpu_percent: number;
+    memory: number;
+    disk_percent: number;
+    network_sent_bytes_per_sec: number;
+    network_recv_bytes_per_sec: number;
+  };
+  history: Array<{ time: string; cpu: number; memory: number }>;
+  alerts: Array<{ severity: string; message: string }>;
+}
+
+export async function fetchDemoOverview(): Promise<DemoOverview> {
+  const { data } = await api.get<DemoOverview>("/demo/overview");
+  return data;
+}
+
+export async function createDevicePairingCode(): Promise<{
+  pairing_code: string;
+  expires_in: number;
+}> {
+  const { data } = await api.post<{
+    pairing_code: string;
+    expires_in: number;
+  }>("/devices/pairing-codes");
+  return data;
+}
+
 export interface ManagedDevice {
   device_id: string;
   device_name: string;

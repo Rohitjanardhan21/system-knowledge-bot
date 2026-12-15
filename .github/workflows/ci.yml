@@ -74,6 +74,21 @@ jobs:
           CVIS_ADMIN_PASS: ci-test-pass
         run: pytest tests/ judgment/ -v --cov=. --cov-report=xml --cov-report=term-missing --cov-fail-under=10 -x
 
+  host-agent:
+    name: Host collector (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with: { python-version: "3.12", cache: pip }
+      - run: pip install -r requirements-host-agent.txt pytest
+      - name: Verify native host collection and secure transport settings
+        run: python -m pytest tests/host_agent -q
+
   # ── 3. Full-stack browser smoke test ──────────────────
   ui-e2e:
     name: Authenticated UI smoke test
@@ -107,6 +122,10 @@ jobs:
           CVIS_ADMIN_USER: ci-admin
           CVIS_ADMIN_PASS: ci-only-password
         run: npm run test:e2e --prefix system-ui
+      - name: Run backend and frontend smoke checks
+        env:
+          CVIS_API_KEY: ci-only-api-key
+        run: python scripts/smoke_test.py --api-key "$CVIS_API_KEY"
       - name: Show service logs on failure
         if: failure()
         run: docker compose logs --no-color --tail 200 backend frontend redis
@@ -118,7 +137,7 @@ jobs:
   build:
     name: Build & push image
     runs-on: ubuntu-22.04
-    needs: test
+    needs: [test, host-agent, ui-e2e]
     permissions:
       contents: read
       packages: write
@@ -163,6 +182,8 @@ jobs:
           platforms: ${{ github.event_name == 'pull_request' && 'linux/amd64' || 'linux/amd64,linux/arm64' }}
           tags:   ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          # Refresh OS security updates instead of reusing a stale apt layer.
+          no-cache-filters: runtime
           cache-from: type=gha
           cache-to:   type=gha,mode=max
       - id: frontend-meta

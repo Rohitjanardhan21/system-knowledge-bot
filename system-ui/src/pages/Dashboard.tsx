@@ -1,14 +1,16 @@
-import { useEffect, useState, useRef, useCallback, useMemo, type CSSProperties, type ReactNode } from "react";
+import { lazy, Suspense, useEffect, useState, useRef, useCallback, useMemo, type CSSProperties, type ReactNode } from "react";
 import { api, fetchDesktopSettings, fetchCognitivePredictions, fetchPredictionAccuracy, fetchCognitiveIncidents, fetchCognitiveIncidentReplay, fetchAlertProcessSuppressions, acknowledgeCognitivePrediction, resolveCognitivePrediction, updateCognitiveIncidentWorkflow, acknowledgeAlert as acknowledgeHostedAlert, snoozeAlert as snoozeHostedAlert, unsnoozeAlert as unsnoozeHostedAlert, suppressAlertProcess, unsuppressAlertProcess, quitDesktopApp, type CognitivePrediction, type PredictionAccuracy, type CognitiveIncident, type CognitiveIncidentReplay } from "../services/api";
-import ErrorLogAnalyzer from "../components/ErrorLogAnalyzer";
-import DesktopSettings from "../components/DesktopSettings";
-import DeviceManagement from "../components/DeviceManagement";
-import NotificationPreferences from "../components/NotificationPreferences";
-import SetupWizard from "../components/SetupWizard";
+import HostTelemetryPanel from "../components/HostTelemetryPanel";
 import {
   AreaChart, Area, CartesianGrid, ResponsiveContainer, RadarChart,
   PolarGrid, PolarAngleAxis, Radar, XAxis, YAxis, Tooltip
 } from "recharts";
+
+const ErrorLogAnalyzer = lazy(() => import("../components/ErrorLogAnalyzer"));
+const DesktopSettings = lazy(() => import("../components/DesktopSettings"));
+const DeviceManagement = lazy(() => import("../components/DeviceManagement"));
+const NotificationPreferences = lazy(() => import("../components/NotificationPreferences"));
+const SetupWizard = lazy(() => import("../components/SetupWizard"));
 
 /* ── THEME ───────────────────────────────────────────────────── */
 const T = {
@@ -1388,9 +1390,10 @@ interface HistoryPoint {
 /* ── MAIN DASHBOARD ──────────────────────────────────────── */
 interface DashboardProps {
   onLogout?: () => void | Promise<void>;
+  onViewDemo?: () => void | Promise<void>;
 }
 
-export default function Dashboard({ onLogout }: DashboardProps) {
+export default function Dashboard({ onLogout, onViewDemo }: DashboardProps) {
 
   const [showLogAnalyzer, setShowLogAnalyzer] = useState(false);
   const [showDesktopSettings, setShowDesktopSettings] = useState(false);
@@ -2021,7 +2024,7 @@ export default function Dashboard({ onLogout }: DashboardProps) {
       ? T.warning
       : T.danger;
   const collectionLabel =
-    collectionState === "healthy" ? "LIVE" :
+    collectionState === "healthy" ? "SERVER LIVE" :
     collectionState === "warming_up" ? "WARMING UP" :
     collectionState === "starting" ? "STARTING" :
     collectionState.toUpperCase();
@@ -2191,14 +2194,16 @@ export default function Dashboard({ onLogout }: DashboardProps) {
     <>
       <style>{STYLES}</style>
       <CircuitBg isCritical={isCritical} isWarning={isWarning} />
-      {showLogAnalyzer && <ErrorLogAnalyzer onClose={() => setShowLogAnalyzer(false)} />}
-      {showDesktopSettings && <DesktopSettings onClose={() => setShowDesktopSettings(false)} />}
-      {showSetupWizard && (
-        <SetupWizard
-          onClose={() => setShowSetupWizard(false)}
-          onComplete={() => setShowSetupWizard(false)}
-        />
-      )}
+      <Suspense fallback={<div role="status" aria-live="polite">Loading panel…</div>}>
+        {showLogAnalyzer && <ErrorLogAnalyzer onClose={() => setShowLogAnalyzer(false)} />}
+        {showDesktopSettings && <DesktopSettings onClose={() => setShowDesktopSettings(false)} />}
+        {showSetupWizard && (
+          <SetupWizard
+            onClose={() => setShowSetupWizard(false)}
+            onComplete={() => setShowSetupWizard(false)}
+          />
+        )}
+      </Suspense>
 
       {/* CRT scanline sweep */}
       <div style={{
@@ -2269,6 +2274,18 @@ export default function Dashboard({ onLogout }: DashboardProps) {
                 <span className="cvis-sidebar-label">{label}</span>
               </button>
             ))}
+            {onViewDemo && (
+              <button
+                type="button"
+                className="cvis-sidebar-item"
+                title={sidebarCollapsed ? "View demo" : undefined}
+                onClick={() => void onViewDemo()}
+                style={{ ...headerActionStyle, textAlign: "left", whiteSpace: "nowrap", padding: "9px 10px" }}
+              >
+                <span className="cvis-sidebar-icon" aria-hidden="true">◇</span>
+                <span className="cvis-sidebar-label">View demo</span>
+              </button>
+            )}
           </nav>
         </aside>
         <button
@@ -2378,6 +2395,12 @@ export default function Dashboard({ onLogout }: DashboardProps) {
           </div>
         )}
 
+        <HostTelemetryPanel />
+
+        <div style={{ color: T.textMuted, fontSize: 10, letterSpacing: "0.14em", marginBottom: 10, fontFamily: "'Share Tech Mono', monospace" }}>
+          BACKEND INSTANCE TELEMETRY
+        </div>
+
         {/* TICKER */}
         <TickerBar history={history} color={color} />
 
@@ -2424,8 +2447,10 @@ export default function Dashboard({ onLogout }: DashboardProps) {
           />
         </div>
 
-        <DeviceManagement />
-        <NotificationPreferences />
+        <Suspense fallback={<div role="status">Loading management panels…</div>}>
+          <DeviceManagement />
+          <NotificationPreferences />
+        </Suspense>
 
         <Section
           title="Long-Term Telemetry"

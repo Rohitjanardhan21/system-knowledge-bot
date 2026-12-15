@@ -345,15 +345,42 @@ def require_scope(needed: str = "read"):
             )
 
         scope = principal.get("scope", "read")
-        if principal.get("demo") is True and request.method not in {
-            "GET",
-            "HEAD",
-            "OPTIONS",
-        }:
-            raise HTTPException(
-                status.HTTP_403_FORBIDDEN,
-                "Demo sessions are read-only",
+        if principal.get("demo") is True:
+            if request.method not in {"GET", "HEAD", "OPTIONS"}:
+                raise HTTPException(
+                    status.HTTP_403_FORBIDDEN,
+                    "Demo sessions are read-only",
+                )
+            if request.url.path.rstrip("/") not in {
+                "/auth/me",
+                "/demo/overview",
+            }:
+                raise HTTPException(
+                    status.HTTP_403_FORBIDDEN,
+                    "Demo sessions can only access demo data",
+                )
+        elif principal.get("workspace_id"):
+            path = request.url.path.rstrip("/")
+            workspace_device_read = request.method == "GET" and (
+                path == "/devices"
+                or (path.startswith("/devices/") and path.count("/") == 2)
             )
+            if not (
+                (
+                    request.method == "GET"
+                    and path
+                    in {
+                        "/auth/me",
+                        "/demo/overview",
+                    }
+                )
+                or workspace_device_read
+                or (request.method == "POST" and path == "/devices/pairing-codes")
+            ):
+                raise HTTPException(
+                    status.HTTP_403_FORBIDDEN,
+                    "Personal accounts can only access their own device data",
+                )
         if not _scope_gte(scope, needed):
             raise HTTPException(
                 status.HTTP_403_FORBIDDEN,

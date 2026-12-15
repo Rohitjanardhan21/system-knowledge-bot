@@ -44,12 +44,28 @@ test("login loads authenticated telemetry and alerts", async ({ page }) => {
   const alerts = await alertsResponse;
   expect(telemetry?.status()).toBe(200);
   expect(alerts?.status()).toBe(200);
+  const liveTelemetry = await telemetry?.json();
+  expect(liveTelemetry?.data_quality).toMatchObject({ source: "live", fresh: true });
+  expect(Number.isFinite(liveTelemetry?.cpu_percent)).toBe(true);
+  expect(liveTelemetry?.system_identity?.platform).toBeTruthy();
+  await expect(page.getByTestId("host-telemetry")).toBeVisible();
   await expect(page.getByText("Authentication required")).toHaveCount(0);
   expect(pageErrors).toEqual([]);
 
   const closeSetupWizard = page.getByRole("button", { name: "Close setup wizard" });
   if (await closeSetupWizard.isVisible().catch(() => false)) {
     await closeSetupWizard.click();
+  }
+  const hostPanel = page.getByTestId("host-telemetry");
+  if (await hostPanel.getByText("LIVE", { exact: true }).count()) {
+    await expect(hostPanel.getByText("CPU", { exact: true })).toBeVisible();
+    await expect(hostPanel.getByText(/SYSTEM DRIVE|ROOT VOLUME/)).toBeVisible();
+  }
+  if (process.env.CVIS_REQUIRE_HOST_TELEMETRY === "true") {
+    await expect(hostPanel.getByRole("status")).toHaveText("LIVE");
+    await expect(hostPanel.getByText("CPU", { exact: true })).toBeVisible();
+    await expect(hostPanel.getByText("MEMORY", { exact: true })).toBeVisible();
+    await expect(hostPanel.getByText(/SYSTEM DRIVE|ROOT VOLUME/)).toBeVisible();
   }
   await expect(page.getByRole("button", { name: "Log out" })).toBeVisible();
   await page.getByRole("button", { name: "Log out" }).click();

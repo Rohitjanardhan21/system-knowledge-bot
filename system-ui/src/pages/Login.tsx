@@ -11,7 +11,7 @@ import {
 } from "../services/auth";
 
 interface LoginProps {
-  onSuccess: () => void;
+  onSuccess: (mode: "user" | "demo") => void;
   resetToken?: string;
   onResetComplete?: () => void;
 }
@@ -80,7 +80,7 @@ function Login({ onSuccess, resetToken, onResetComplete }: LoginProps) {
         setNotice("If registration succeeded, a verification link was sent to your email. The link expires in one hour.");
       } else {
         await login(username, password);
-        onSuccess();
+        onSuccess("user");
       }
     } catch (caught) {
       const responseMessage = axios.isAxiosError(caught)
@@ -127,7 +127,7 @@ function Login({ onSuccess, resetToken, onResetComplete }: LoginProps) {
     setLoading(true);
     try {
       await loginAsDemo();
-      onSuccess();
+      onSuccess("demo");
     } catch (caught) {
       const responseMessage = axios.isAxiosError(caught)
         ? caught.response?.data?.detail
