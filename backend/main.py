@@ -1910,6 +1910,11 @@ async def delete_key(
 async def os_status(
     principal: dict = Depends(require_scope("read")),
 ):
+    if principal.get("workspace_id"):
+        raise HTTPException(
+            403,
+            "Personal accounts can only access telemetry from their own devices",
+        )
     cached = await get_cached_metrics()
     status = _collection_status()
     model_quality = get_remote_inference().quality(
