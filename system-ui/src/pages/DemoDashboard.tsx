@@ -339,8 +339,6 @@ export default function DemoDashboard({ onSignIn }: DemoDashboardProps) {
 
   useEffect(() => {
     let active = true;
-    setLoading(true);
-    setError("");
     fetchDemoOverview()
       .then((overview) => {
         if (active) setData(overview);
